@@ -1,0 +1,67 @@
+{
+  "name": "deadblock",
+  "productName": "DEADBLOCK",
+  "version": "0.1.0",
+  "description": "DEADBLOCK — 2D pixel-art co-op LAN extraction survival game.",
+  "main": "dist-electron/main.cjs",
+  "author": "Кирилл",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "make-icon": "node tools/make-icon.mjs",
+    "dev": "vite",
+    "build:web": "npm run make-icon && vite build",
+    "build:electron": "esbuild src/electron/main.ts src/electron/preload.ts --bundle --platform=node --format=cjs --outdir=dist-electron --out-extension:.js=.cjs --external:electron --external:ws",
+    "dev:electron": "npm run build:web && npm run build:electron && electron .",
+    "typecheck": "tsc --noEmit -p tsconfig.sim.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
+    "test": "vitest run",
+    "dist:dir": "npm run build:web && npm run build:electron && electron-builder --win dir --publish never",
+    "dist": "npm run build:web && npm run build:electron && electron-builder --win portable nsis --publish never",
+    "smoke": "node tools/smoke.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.23.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  },
+  "build": {
+    "appId": "com.vdrugg.deadblock",
+    "productName": "DEADBLOCK",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "dist-web/**/*",
+      "build/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "nsis"
+      ],
+      "icon": "build/icon.png",
+      "signExecutable": false
+    },
+    "portable": {
+      "artifactName": "DEADBLOCK-${version}-portable.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "DEADBLOCK-${version}-setup.exe",
+      "shortcutName": "DEADBLOCK"
+    }
+  }
+}
