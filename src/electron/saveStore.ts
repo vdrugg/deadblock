@@ -14,12 +14,14 @@ export class SaveStore {
   private savePath: string;
   private bakPath: string;
   private tmpPath: string;
+  private legacyPath: string;
 
   constructor(private userDataDir: string) {
     mkdirSync(userDataDir, { recursive: true });
-    this.savePath = join(userDataDir, 'save.v1.json');
-    this.bakPath = join(userDataDir, 'save.v1.json.bak');
-    this.tmpPath = join(userDataDir, 'save.v1.json.tmp');
+    this.savePath = join(userDataDir, 'save.v2.json');
+    this.bakPath = join(userDataDir, 'save.v2.json.bak');
+    this.tmpPath = join(userDataDir, 'save.v2.json.tmp');
+    this.legacyPath = join(userDataDir, 'save.v1.json');
   }
 
   loadOrCreate(hostToken: string, hostName: string): { save: SaveEnvelope; warning?: string } {
@@ -29,7 +31,14 @@ export class SaveStore {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
         const res = validateSaveEnvelope(parsed);
         if (res.ok) return { ok: true, save: res.save };
-        return { ok: false, future: res.reason === 'FUTURE_SCHEMA', err: res.message };
+        return {
+          ok: false,
+          future: res.reason === 'FUTURE_SCHEMA',
+          err:
+            res.reason === 'FUTURE_SCHEMA'
+              ? 'Сохранение создано более новой версией DEADBLOCK.'
+              : 'Файл сохранения повреждён.',
+        };
       } catch (e) {
         return { ok: false, future: false, err: String(e) };
       }
@@ -53,10 +62,20 @@ export class SaveStore {
     }
 
     if (existsSync(this.savePath)) {
-      const corruptPath = join(this.userDataDir, `save.v1.corrupt.${Date.now()}.json`);
+      const corruptPath = join(this.userDataDir, `save.v2.corrupt.${Date.now()}.json`);
       try {
         renameSync(this.savePath, corruptPath);
       } catch {}
+    }
+
+    const legacy = tryRead(this.legacyPath);
+    if (legacy?.ok) {
+      recoverEscrowOnStartup(legacy.save);
+      this.write(legacy.save);
+      return {
+        save: legacy.save,
+        warning: 'Профиль v1 бережно перенесён в DEADBLOCK v2 с памятным жетоном пионера!',
+      };
     }
 
     const fresh = createDefaultSave(hostToken, hostName);

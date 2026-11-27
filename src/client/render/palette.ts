@@ -1,38 +1,42 @@
 /**
- * Cohesive post-Soviet dusk & shelter pixel-art color palette (zero neon AI-slop).
- * Tuned for high readability at 54% dusk ambient + flashlight cones + warm lamps.
+ * Cohesive post-Soviet dusk & shelter HD pixel palette (zero neon AI-slop).
  */
 export const PALETTE = {
-  bgDeep: '#0d1115',
+  bgDeep: '#0c1014',
   panelBg: 'rgba(17, 22, 27, 0.94)',
   panelBorder: '#35414c',
   textMain: '#eae2cf',
   textMuted: '#99a3ad',
 
   // Exterior & vegetation
-  grassA: '#263726',
-  grassB: '#202e20',
-  grassTip: '#344b33',
-  roadA: '#2f353d',
-  roadB: '#292e36',
-  roadCurb: '#4a535e',
-  roadLine: '#a38741',
+  grassA: '#233423',
+  grassB: '#1d2b1d',
+  grassC: '#2b3e28',
+  grassTip: '#395134',
+  roadA: '#2d333b',
+  roadB: '#262b33',
+  roadCurb: '#525b66',
+  roadLine: '#b18f3d',
   sidewalk: '#3c424b',
 
-  // Interior floor & shelter concrete
-  floorIntA: '#4f3f30',
-  floorIntB: '#423326',
-  floorPlank: '#5e4b3a',
-  bunkerFloorA: '#363f47',
-  bunkerFloorB: '#2f373f',
-  bunkerSeam: '#232930',
+  // Interior floors & shelter concrete
+  floorIntA: '#544333',
+  floorIntB: '#463729',
+  floorPlank: '#65513d',
+  clinicTileA: '#525e5c',
+  clinicTileB: '#475250',
+  depotConcA: '#363b40',
+  depotConcB: '#2d3237',
+  bunkerFloorA: '#343c44',
+  bunkerFloorB: '#2c343b',
+  bunkerSeam: '#21272d',
   bunkerHazard: '#c78c34',
 
   // Walls, windows, doors & roofs
   wallTop: '#6c747e',
-  wallLight: '#858e99',
-  wallFace: '#484f57',
-  wallDark: '#262b31',
+  wallLight: '#87919c',
+  wallFace: '#464d55',
+  wallDark: '#23282e',
 
   windowGlass: '#537687',
   windowFrame: '#323942',
@@ -42,10 +46,11 @@ export const PALETTE = {
   doorClosed: '#7d5434',
   doorTrim: '#472d19',
   doorOpen: '#3a424a',
+  doorSteel: '#525d69',
 
-  roofBase: '#2d353d',
-  roofShingle: '#232a31',
-  roofEdge: '#485460',
+  roofBase: '#2b333b',
+  roofShingle: '#222830',
+  roofEdge: '#4c5864',
 
   // Special zones
   extractGreen: '#469e5c',
@@ -57,4 +62,6 @@ export const PALETTE = {
   healthWarn: '#d49a3a',
   healthCrit: '#c9433a',
   ammoAmber: '#d9a441',
+  radGlow: '#75b858',
+  acidGlow: '#91c93e',
 } as const;

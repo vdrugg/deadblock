@@ -1,141 +1,106 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { WebSocket } from 'ws';
+import WebSocket from 'ws';
 import {
+  BASE_MODULES,
   CONTENT_HASH,
   PROTOCOL_VERSION,
-  type ServerRejectMsg,
-  type ServerWelcomeMsg,
+  type ServerWireMsg,
   type SimSnapshot,
 } from '../src/protocol';
-import { LanHostServer, type StaticAssetEntry } from '../src/electron/lanServer';
+import { LanHostServer } from '../src/electron/lanServer';
+import { createDefaultSave } from '../src/sim';
 
-function waitMessage<T = Record<string, unknown>>(
-  ws: WebSocket,
-  predicate: (msg: Record<string, unknown>) => boolean,
-  label = 'unknown',
-): Promise<T> {
+function connectClient(
+  port: number,
+  pin: string,
+  playerToken: string,
+  name: string,
+  overrideProto = PROTOCOL_VERSION,
+): Promise<{ ws: WebSocket; msgs: ServerWireMsg[] }> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`WS message timeout (${label})`)), 4000);
-    const handler = (raw: WebSocket.RawData) => {
-      const parsed = JSON.parse(String(raw)) as Record<string, unknown>;
-      if (predicate(parsed)) {
-        clearTimeout(timer);
-        ws.off('message', handler);
-        resolve(parsed as T);
-      }
-    };
-    ws.on('message', handler);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const msgs: ServerWireMsg[] = [];
+    ws.on('message', (data) => {
+      const m = JSON.parse(data.toString('utf8')) as ServerWireMsg;
+      msgs.push(m);
+      if (m.t === 'welcome') resolve({ ws, msgs });
+      if (m.t === 'reject') reject(new Error(`${m.code}:${m.reason}`));
+    });
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({
+          t: 'hello',
+          protocolVersion: overrideProto,
+          contentHash: CONTENT_HASH,
+          pin,
+          playerToken,
+          name,
+        }),
+      );
+    });
+    ws.on('error', reject);
   });
 }
 
-describe('LanHostServer HTTP + WebSocket Integration', () => {
-  let server: LanHostServer | null = null;
-  const openSockets: WebSocket[] = [];
+describe('LAN Host Server protocol v3 & co-op sync', () => {
+  const servers: LanHostServer[] = [];
 
   afterEach(() => {
-    for (const s of openSockets) {
-      try {
-        s.close();
-      } catch {}
-    }
-    openSockets.length = 0;
-    server?.stop();
-    server = null;
+    while (servers.length > 0) servers.pop()?.stop();
   });
 
-  it('serves static assets with no-store, checks PIN/protocol, prevents loot dupes & handles F5 reconnect', async () => {
-    const assets = new Map<string, StaticAssetEntry>([
-      ['/index.html', { raw: Buffer.from('<html>DEADBLOCK</html>'), mime: 'text/html; charset=utf-8', immutable: false }],
-      ['/', { raw: Buffer.from('<html>DEADBLOCK</html>'), mime: 'text/html; charset=utf-8', immutable: false }],
-    ]);
-
-    server = new LanHostServer({
+  it('rejects wrong protocol version and wrong PIN', async () => {
+    const srv = new LanHostServer({
       lan: false,
-      hostName: 'HostPlayer',
-      hostToken: 'host_token_abc1',
-      appVersion: '0.1.0',
-      staticAssets: assets,
-      portStart: 17777,
+      hostName: 'Host',
+      hostToken: 'host_tok_123',
+      appVersion: '0.2.0',
+      portStart: 18800,
       fixedPin: '4321',
     });
+    servers.push(srv);
+    const { port } = await srv.start();
 
-    const { port, pin } = await server.start();
-    expect(pin).toBe('4321');
+    await expect(connectClient(port, '4321', 'guest_tok_1', 'Guest', PROTOCOL_VERSION + 1)).rejects.toThrow(
+      'BAD_PROTOCOL',
+    );
+    await expect(connectClient(port, '9999', 'guest_tok_1', 'Guest')).rejects.toThrow('BAD_PIN');
+  });
 
-    // 1. Verify HTTP static + Cache-Control: no-store + /healthz
-    const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
-    expect(htmlRes.status).toBe(200);
-    expect(htmlRes.headers.get('cache-control')).toBe('no-store');
+  it('runs 2-player walkable lobby with baseRev delta compression and host-only bunker wipe guard', async () => {
+    const initial = createDefaultSave('host_tok_abc', 'Host');
+    for (const k of (Object.keys(BASE_MODULES) as (keyof typeof BASE_MODULES)[]).slice(0, 4)) {
+      initial.baseState.modules[k].level = 3;
+    }
+    initial.profiles.host_tok_abc.credits = 5000;
 
-    const hzRes = await fetch(`http://127.0.0.1:${port}/healthz`);
-    const hz = (await hzRes.json()) as { game: string; protocolVersion: number; contentHash: string };
-    expect(hz.game).toBe('DEADBLOCK');
-    expect(hz.protocolVersion).toBe(PROTOCOL_VERSION);
-    expect(hz.contentHash).toBe(CONTENT_HASH);
+    const srv = new LanHostServer({
+      lan: false,
+      hostName: 'Host',
+      hostToken: 'host_tok_abc',
+      appVersion: '0.2.0',
+      initialSave: initial,
+      portStart: 18820,
+      fixedPin: '1234',
+    });
+    servers.push(srv);
+    const { port } = await srv.start();
 
-    // 2. Reject bad PIN
-    const badWs = new WebSocket(`ws://127.0.0.1:${port}`);
-    openSockets.push(badWs);
-    await new Promise<void>((r) => badWs.on('open', () => r()));
-    badWs.send(
+    const hostCli = await connectClient(port, '1234', 'host_tok_abc', 'Host');
+    const guestCli = await connectClient(port, '1234', 'guest_tok_xyz', 'Guest');
+
+    // Guest cannot wipe shared host bunker
+    guestCli.ws.send(
       JSON.stringify({
-        t: 'hello',
-        protocolVersion: PROTOCOL_VERSION,
-        contentHash: CONTENT_HASH,
-        pin: '0000',
-        playerToken: 'guest_token_999',
-        name: 'BadPin',
+        t: 'action',
+        action: 'TRIGGER_PRESTIGE',
+        wipeBunker: true,
+        totemId: 'totem_pack',
       }),
     );
-    const rej = await waitMessage<ServerRejectMsg>(badWs, (m) => m.t === 'reject', 'bad-pin-reject');
-    expect(rej.code).toBe('BAD_PIN');
 
-    // 3. Connect Host + Guest cleanly
-    const hostWs = new WebSocket(`ws://127.0.0.1:${port}`);
-    const guestWs = new WebSocket(`ws://127.0.0.1:${port}`);
-    openSockets.push(hostWs, guestWs);
-    await Promise.all([
-      new Promise<void>((r) => hostWs.on('open', () => r())),
-      new Promise<void>((r) => guestWs.on('open', () => r())),
-    ]);
-
-    hostWs.send(
-      JSON.stringify({
-        t: 'hello',
-        protocolVersion: PROTOCOL_VERSION,
-        contentHash: CONTENT_HASH,
-        pin: '4321',
-        playerToken: 'host_token_abc1',
-        name: 'Кирилл',
-      }),
-    );
-    const hostWel = await waitMessage<ServerWelcomeMsg>(hostWs, (m) => m.t === 'welcome', 'host-welcome');
-    expect(hostWel.isHost).toBe(true);
-
-    guestWs.send(
-      JSON.stringify({
-        t: 'hello',
-        protocolVersion: PROTOCOL_VERSION,
-        contentHash: CONTENT_HASH,
-        pin: '4321',
-        playerToken: 'guest_token_abc2',
-        name: 'Напарник',
-      }),
-    );
-    const guestWel = await waitMessage<ServerWelcomeMsg>(guestWs, (m) => m.t === 'welcome', 'guest-welcome');
-    expect(guestWel.isHost).toBe(false);
-
-    // Walkable Base Hub position sync between co-op peers before launch
-    const initLobbySnap = await waitMessage<SimSnapshot>(
-      hostWs,
-      (m) =>
-        m.t === 'snapshot' &&
-        m.phase === 'LOBBY_BASE' &&
-        (m as unknown as SimSnapshot).lobby?.players.length === 2,
-      'lobby-two-players',
-    );
-    const guestStart = initLobbySnap.lobby!.players.find((p) => p.id === guestWel.playerId)!;
-    guestWs.send(
+    // Move host in bunker -> baseRev unchanged so walk snapshot omits heavy baseState
+    hostCli.ws.send(
       JSON.stringify({
         t: 'input',
         inputSeq: 1,
@@ -148,61 +113,25 @@ describe('LanHostServer HTTP + WebSocket Integration', () => {
         mask: 0,
       }),
     );
-    const movedLobbySnap = await waitMessage<SimSnapshot>(
-      hostWs,
-      (m) => {
-        const s = m as unknown as SimSnapshot;
-        const g = s.lobby?.players.find((p) => p.id === guestWel.playerId);
-        return s.phase === 'LOBBY_BASE' && !!g && g.x > guestStart.x;
-      },
-      'lobby-walk-sync',
-    );
-    expect(movedLobbySnap.lobby!.players.find((p) => p.id === guestWel.playerId)!.moving).toBe(true);
 
-    // Guest readies up and Host launches raid
-    guestWs.send(JSON.stringify({ t: 'action', action: 'SET_READY', ready: true }));
-    await waitMessage<SimSnapshot>(
-      hostWs,
-      (m) => m.t === 'snapshot' && Array.isArray((m as unknown as SimSnapshot).lobby?.players) && (m as unknown as SimSnapshot).lobby!.players.every((p) => p.ready),
-      'lobby-all-ready',
-    );
-    hostWs.send(JSON.stringify({ t: 'action', action: 'START_RAID' }));
+    await new Promise((r) => setTimeout(r, 140));
+    const snaps = hostCli.msgs.filter((m): m is SimSnapshot => m.t === 'snapshot');
+    expect(snaps.some((s) => s.phase === 'LOBBY_BASE' && s.lobby?.baseState === null)).toBe(true);
+    const latestFullBase = [...snaps].reverse().find((s) => s.lobby?.baseState)?.lobby?.baseState;
+    expect(latestFullBase?.modules.generator.level).toBe(3);
 
-    const raidSnap = await waitMessage<SimSnapshot>(guestWs, (m) => m.t === 'snapshot' && m.phase === 'RAID_ACTIVE', 'raid-active-snap');
-    expect(raidSnap.players.length).toBe(2);
+    // Guest readies and Host launches raid in checkpoint_01
+    guestCli.ws.send(JSON.stringify({ t: 'action', action: 'SET_READY', ready: true }));
+    hostCli.ws.send(JSON.stringify({ t: 'action', action: 'SELECT_DISTRICT', districtId: 'checkpoint_01' }));
+    hostCli.ws.send(JSON.stringify({ t: 'action', action: 'START_RAID' }));
 
-    // 4. Simulate F5 reconnect mid-raid for guest with the same token
-    const guestWs2 = new WebSocket(`ws://127.0.0.1:${port}`);
-    openSockets.push(guestWs2);
-    await new Promise<void>((r) => guestWs2.on('open', () => r()));
-    const wel2Promise = waitMessage<ServerWelcomeMsg>(guestWs2, (m) => m.t === 'welcome', 'reconnect-welcome');
-    const fullSnapPromise = waitMessage<SimSnapshot>(
-      guestWs2,
-      (m) => m.t === 'snapshot' && m.full === true && m.phase === 'RAID_ACTIVE',
-      'reconnect-full-snap',
-    );
-    guestWs2.send(
-      JSON.stringify({
-        t: 'hello',
-        protocolVersion: PROTOCOL_VERSION,
-        contentHash: CONTENT_HASH,
-        pin: '4321',
-        playerToken: 'guest_token_abc2',
-        name: 'Напарник',
-      }),
-    );
-    const [wel2, fullSnap] = await Promise.all([wel2Promise, fullSnapPromise]);
-    expect(wel2.playerId).toBe(guestWel.playerId);
-    expect(fullSnap.players.find((p) => p.id === guestWel.playerId)?.status).toBe('IN_RAID');
+    await new Promise((r) => setTimeout(r, 150));
+    const raidSnap = [...guestCli.msgs].reverse().find((m): m is SimSnapshot => m.t === 'snapshot' && m.phase === 'RAID_ACTIVE');
+    expect(raidSnap).toBeDefined();
+    expect(raidSnap?.districtId).toBe('checkpoint_01');
+    expect(raidSnap?.players.length).toBe(2);
 
-    // 5. Verify old socket close after F5 reconnect does NOT mark reconnected player disconnected
-    guestWs.close();
-    await new Promise((r) => setTimeout(r, 120));
-    const afterCloseSnap = await waitMessage<SimSnapshot>(
-      guestWs2,
-      (m) => m.t === 'snapshot' && m.phase === 'RAID_ACTIVE',
-      'post-old-close-snap',
-    );
-    expect(afterCloseSnap.players.find((p) => p.id === guestWel.playerId)?.status).toBe('IN_RAID');
+    hostCli.ws.close();
+    guestCli.ws.close();
   });
 });

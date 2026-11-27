@@ -1,15 +1,26 @@
 import {
+  BASE_SPRINT_SPEED,
+  BASE_WALK_SPEED,
   CONTENT_HASH,
   ITEMS,
+  InputMask,
+  MAP_SIZE,
+  PLAYER_RADIUS,
+  PREDICT_SNAP_TOLERANCE_PX,
   PROTOCOL_VERSION,
+  TICK_DT,
   TICK_MS,
+  TileKind,
+  type BaseState,
   type ClientActionMsg,
   type ClientInputCmd,
+  type ContainerSnapshot,
   type DistrictId,
-  type HealthzResponse,
-  type PlayerSnapshot,
+  type MatchPhase,
+  type PlayerProfile,
   type RaidOutcomeDelta,
   type SaveEnvelope,
+  type ServerWireMsg,
   type SessionTransport,
   type SimEvent,
   type SimSnapshot,
@@ -21,194 +32,284 @@ import {
   BaseHubSim,
   RaidEngine,
   applyBaseAction,
+  applyBaseRubbleToTiles,
   buildBaseHubMap,
   buildDistrictMap,
   buildRaidManifest,
   cloneProfile,
+  computePlayerMoveSpeed,
+  computeWeaponVisualFlags,
   createDefaultSave,
   getOrCreateProfile,
   recoverEscrowOnStartup,
   settlePlayerOutcome,
   stepPlayerMove,
-  type BaseHubMap,
-  type DistrictMap,
 } from '../../sim';
-import { getPlayerToken, getStoredPlayerName } from '../env';
 
-const SOLO_SAVE_KEY = 'deadblock.soloSave.v1';
+const SOLO_SAVE_KEY = 'deadblock.soloSave.v2';
+const SOLO_LEGACY_SAVE_KEY = 'deadblock.soloSave.v1';
+const PLAYER_TOKEN_KEY = 'deadblock.playerToken.v1';
 
-function loadOrCreateSoloSave(token: string, name: string): SaveEnvelope {
+export function getOrCreatePlayerToken(): string {
   try {
-    const raw = localStorage.getItem(SOLO_SAVE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
+    const existing = localStorage.getItem(PLAYER_TOKEN_KEY);
+    if (existing && existing.length >= 6) return existing;
+    const fresh = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+    localStorage.setItem(PLAYER_TOKEN_KEY, fresh);
+    return fresh;
+  } catch {
+    return 'p_' + Math.random().toString(36).slice(2, 10);
+  }
+}
+
+export function loadOrCreateSoloSave(hostToken: string, hostName: string): { save: SaveEnvelope; warning?: string } {
+  try {
+    const rawV2 = localStorage.getItem(SOLO_SAVE_KEY);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2);
+      const res = validateSaveEnvelope(parsed);
+      if (res.ok) {
+        const hadEscrow = recoverEscrowOnStartup(res.save);
+        if (hadEscrow) {
+          localStorage.setItem(SOLO_SAVE_KEY, JSON.stringify(res.save));
+        }
+        return { save: res.save };
+      }
+      if (res.reason === 'FUTURE_SCHEMA') {
+        return {
+          save: createDefaultSave(hostToken, hostName),
+          warning: 'Сохранение создано более новой версией DEADBLOCK — открыт новый профиль.',
+        };
+      }
+    }
+
+    const rawV1 = localStorage.getItem(SOLO_LEGACY_SAVE_KEY);
+    if (rawV1) {
+      const parsed = JSON.parse(rawV1);
       const res = validateSaveEnvelope(parsed);
       if (res.ok) {
         recoverEscrowOnStartup(res.save);
-        getOrCreateProfile(res.save, token, name);
-        return res.save;
+        localStorage.setItem(SOLO_SAVE_KEY, JSON.stringify(res.save));
+        return {
+          save: res.save,
+          warning: 'Профиль v1 перенесён в DEADBLOCK v2 с памятным жетоном пионера!',
+        };
       }
     }
   } catch {
-    // Fallback to clean save on parse error
+    // Corrupted localStorage falls back to clean zero-to-hero start
   }
-  const fresh = createDefaultSave(token, name);
-  localStorage.setItem(SOLO_SAVE_KEY, JSON.stringify(fresh));
-  return fresh;
-}
 
-function persistSoloSave(save: SaveEnvelope): void {
+  const fresh = createDefaultSave(hostToken, hostName);
   try {
-    localStorage.setItem(SOLO_SAVE_KEY, JSON.stringify(save));
-  } catch {
-    // Ignore quota errors
-  }
+    localStorage.setItem(SOLO_SAVE_KEY, JSON.stringify(fresh));
+  } catch {}
+  return { save: fresh };
 }
 
-export class LocalLoopbackTransport implements SessionTransport {
+export class SoloWebTransport implements SessionTransport {
   readonly mode = 'SOLO_WEB' as const;
-  private token = getPlayerToken();
-  private playerName = getStoredPlayerName();
+
+  private snapListeners = new Set<(snap: SimSnapshot) => void>();
+  private eventListeners = new Set<(events: SimEvent[]) => void>();
+  private statusListeners = new Set<(s: TransportConnectionState, detail?: string) => void>();
+
   private save: SaveEnvelope;
+  private startupWarning?: string;
   private districtId: DistrictId = 'suburb_01';
+  private phase: MatchPhase = 'LOBBY_BASE';
   private raid: RaidEngine | null = null;
   private baseHub = new BaseHubSim();
-  private lobbyDirty = false;
-  private lastAckInputSeq = 0;
-  private timer: number | null = null;
-  private snapListeners = new Set<(s: SimSnapshot) => void>();
-  private eventListeners = new Set<(e: SimEvent[]) => void>();
-  private statusListeners = new Set<(st: TransportConnectionState, detail?: string) => void>();
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private lastInputSeq = 0;
+  private lastLobbyActiveSlot: 0 | 1 | 2 = 0;
   private lastSimStepMs = 0;
-  private lastSummary: SimSnapshot['lastRaidSummary'] = null;
-  private lobbyLootGained = 0;
+  private baseRev = 1;
+  private profileRev = 1;
+  private lastRaidSummary: SimSnapshot['lastRaidSummary'] = null;
+  private disconnected = false;
+  private pendingWarnEmitted = false;
 
-  constructor() {
-    this.save = loadOrCreateSoloSave(this.token, this.playerName);
+  constructor(private hostToken: string, private hostName: string) {
+    const loaded = loadOrCreateSoloSave(hostToken, hostName);
+    this.save = loaded.save;
+    this.startupWarning = loaded.warning;
+    getOrCreateProfile(this.save, hostToken, hostName);
+    this.baseHub.syncRubble(this.save.baseState.rubbleCleared);
+  }
+
+  private persist(): void {
+    try {
+      this.save.updatedAt = Date.now();
+      localStorage.setItem(SOLO_SAVE_KEY, JSON.stringify(this.save));
+    } catch {}
   }
 
   async connect(): Promise<void> {
+    this.disconnected = false;
     this.emitStatus('connected');
-    if (this.timer !== null) window.clearInterval(this.timer);
-    this.timer = window.setInterval(() => this.tick(), TICK_MS);
-    this.emitCurrentSnapshot(true);
+    this.emitLobbySnapshot(true);
+    if (this.startupWarning && !this.pendingWarnEmitted) {
+      this.pendingWarnEmitted = true;
+      this.emitEvents([{ seq: Date.now(), tick: 0, type: 'TOAST', text: this.startupWarning, tone: 'info' }]);
+    }
+    if (!this.tickTimer) {
+      this.tickTimer = setInterval(() => this.onTick(), TICK_MS);
+    }
   }
 
   disconnect(): void {
-    if (this.timer !== null) {
-      window.clearInterval(this.timer);
-      this.timer = null;
+    this.disconnected = true;
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (this.raid) {
+      this.raid.forceFinishAbandoned();
+      this.raid = null;
+      this.persist();
     }
     this.emitStatus('disconnected');
   }
 
   sendInput(cmd: ClientInputCmd): void {
-    if (this.raid && this.raid.phase === 'RAID_ACTIVE') {
+    if (this.disconnected) return;
+    this.lastInputSeq = cmd.inputSeq;
+    this.lastLobbyActiveSlot = cmd.activeSlot;
+
+    if (this.phase === 'RAID_ACTIVE' && this.raid) {
       this.raid.submitInput(1, cmd);
-    } else if (!this.raid) {
-      this.baseHub.stepPlayer(1, cmd);
-      this.lastAckInputSeq = cmd.inputSeq;
-      this.lobbyDirty = true;
+      return;
+    }
+
+    if (this.phase === 'LOBBY_BASE') {
+      const prof = getOrCreateProfile(this.save, this.hostToken, this.hostName);
+      const mods = this.save.baseState.modules;
+      const rangeAllowed = !mods.shooting_range.destroyed && mods.shooting_range.level > 0;
+      const gun =
+        cmd.activeSlot === 0 ? prof.equipment.primary : cmd.activeSlot === 1 ? prof.equipment.secondary : null;
+      const hubEvents: SimEvent[] = [];
+      this.baseHub.stepPlayer(1, cmd, rangeAllowed, gun, (ev) => hubEvents.push(ev));
+      if (hubEvents.length > 0) this.emitEvents(hubEvents);
+      this.emitLobbySnapshot(false);
     }
   }
 
   sendAction(action: ClientActionMsg): void {
+    if (this.disconnected) return;
+
     if (action.action === 'SET_NAME') {
-      this.playerName = action.name;
-      getOrCreateProfile(this.save, this.token, this.playerName);
-      persistSoloSave(this.save);
-      this.emitCurrentSnapshot(false);
+      this.hostName = action.name;
+      getOrCreateProfile(this.save, this.hostToken, action.name);
+      this.profileRev++;
+      this.persist();
+      this.emitLobbySnapshot(true);
       return;
     }
 
-    if (this.raid && this.raid.phase === 'RAID_ACTIVE') {
+    if (this.phase === 'RAID_ACTIVE' && this.raid) {
       this.raid.applyAction(1, action);
-      this.emitEvents(this.raid.drainEvents());
-      this.emitCurrentSnapshot(false);
+      const evs = this.raid.drainEvents();
+      if (evs.length > 0) this.emitEvents(evs);
+      this.emitSnapshot(this.raid.buildSnapshotForPlayer(1, false));
       return;
     }
+
+    if (this.phase !== 'LOBBY_BASE') return;
 
     if (action.action === 'SELECT_DISTRICT') {
       this.districtId = action.districtId;
-      this.emitCurrentSnapshot(false);
+      this.emitLobbySnapshot(false);
       return;
     }
 
-    if (action.action === 'START_RAID' || action.action === 'SET_READY') {
-      if (action.action === 'SET_READY' && !action.ready) return;
-      this.lastSummary = null;
-      this.lobbyLootGained = 0;
-      const seed = (Date.now() ^ 0x9e3779b9) >>> 0;
-      const manifest = buildRaidManifest(
-        this.save,
-        this.districtId,
-        [{ id: 1, token: this.token, name: this.playerName }],
-        seed,
-        `solo_${Date.now()}`,
-      );
-      persistSoloSave(this.save);
-      this.raid = new RaidEngine(manifest, {
-        onPlayerSettled: (delta: RaidOutcomeDelta) => {
-          this.lobbyLootGained = settlePlayerOutcome(this.save, delta);
-          persistSoloSave(this.save);
-          this.lastSummary = {
-            extracted: delta.extracted,
-            kills: delta.kills,
-            lootGained: this.lobbyLootGained,
-            reason: delta.extracted ? 'Успешная эвакуация' : 'Вы погибли в рейде',
-          };
-          return this.lobbyLootGained;
-        },
-        onRaidFinished: () => {
-          this.raid = null;
-          this.emitCurrentSnapshot(true);
-        },
-      });
-      this.emitCurrentSnapshot(true);
+    if (action.action === 'START_RAID') {
+      this.launchRaid();
       return;
     }
 
-    const res = applyBaseAction(this.save, this.token, action);
-    persistSoloSave(this.save);
+    if (action.action === 'SET_READY') {
+      this.emitLobbySnapshot(false);
+      return;
+    }
+
+    const res = applyBaseAction(this.save, this.hostToken, action);
+    if (res.ok) {
+      this.baseRev++;
+      this.profileRev++;
+      this.baseHub.syncRubble(this.save.baseState.rubbleCleared);
+      this.persist();
+    }
     if (res.message) {
-      this.emitEvents([
-        { seq: Date.now(), tick: 0, type: 'TOAST', text: res.message, tone: res.ok ? 'ok' : 'warn' },
-      ]);
+      this.emitEvents([{ seq: Date.now(), tick: 0, type: 'TOAST', text: res.message, tone: res.ok ? 'ok' : 'warn' }]);
     }
-    this.emitCurrentSnapshot(false);
+    this.emitLobbySnapshot(true);
   }
 
-  private tick(): void {
-    if (!this.raid) {
-      if (this.lobbyDirty) {
-        this.lobbyDirty = false;
-        this.emitCurrentSnapshot(false);
-      }
-      return;
-    }
+  private launchRaid(): void {
+    this.lastRaidSummary = null;
+    const seed = (Date.now() ^ 0x5f3759df) >>> 0;
+    const manifest = buildRaidManifest(
+      this.save,
+      this.districtId,
+      [{ id: 1, token: this.hostToken, name: this.hostName }],
+      seed,
+      `solo_${Date.now()}`,
+    );
+    this.persist();
+
+    this.raid = new RaidEngine(manifest, {
+      onPlayerSettled: (delta: RaidOutcomeDelta) => {
+        const gained = settlePlayerOutcome(this.save, delta);
+        this.baseRev++;
+        this.profileRev++;
+        this.persist();
+        this.lastRaidSummary = {
+          extracted: delta.extracted,
+          kills: delta.kills,
+          bossKills: delta.bossKills,
+          lootGained: gained,
+          reason: delta.extracted ? 'Успешная эвакуация' : 'Погиб в рейде',
+        };
+        return gained;
+      },
+      onRaidFinished: () => {
+        this.raid = null;
+        this.phase = 'LOBBY_BASE';
+        this.baseRev++;
+        this.profileRev++;
+        this.baseHub.syncRubble(this.save.baseState.rubbleCleared);
+        this.persist();
+        this.emitLobbySnapshot(true);
+      },
+    });
+    this.phase = 'RAID_ACTIVE';
+    this.emitSnapshot(this.raid.buildSnapshotForPlayer(1, true));
+  }
+
+  private onTick(): void {
+    if (this.phase !== 'RAID_ACTIVE' || !this.raid) return;
     const t0 = performance.now();
     this.raid.step();
-    this.lastSimStepMs = Math.round((performance.now() - t0) * 100) / 100;
-    const events = this.raid.drainEvents();
-    if (events.length > 0) this.emitEvents(events);
-    if (this.raid) {
-      this.emitCurrentSnapshot(false);
+    const evs = this.raid.drainEvents();
+    if (evs.length > 0) this.emitEvents(evs);
+    if (this.raid && this.phase === 'RAID_ACTIVE') {
+      this.emitSnapshot(this.raid.buildSnapshotForPlayer(1, false));
     }
+    this.lastSimStepMs = Math.round((performance.now() - t0) * 100) / 100;
   }
 
-  private emitCurrentSnapshot(full: boolean): void {
-    if (this.raid) {
-      const snap = this.raid.buildSnapshotForPlayer(1, full);
-      for (const fn of this.snapListeners) fn(snap);
-      return;
-    }
-
-    const prof = getOrCreateProfile(this.save, this.token, this.playerName);
-    const gearCount =
-      prof.backpack.filter(Boolean).length +
-      (prof.equipment.primary ? 1 : 0) +
-      (prof.equipment.armor ? 1 : 0);
+  private emitLobbySnapshot(full: boolean): void {
+    const prof = getOrCreateProfile(this.save, this.hostToken, this.hostName);
     const pos = this.baseHub.ensurePlayer(1, 0);
+    const heldEntry =
+      this.lastLobbyActiveSlot === 0
+        ? prof.equipment.primary
+        : this.lastLobbyActiveSlot === 1
+          ? prof.equipment.secondary
+          : prof.equipment.melee;
+    const gearCount =
+      prof.backpack.filter(Boolean).length + (prof.equipment.primary ? 1 : 0) + (prof.equipment.armor ? 1 : 0);
 
     const snap: SimSnapshot = {
       t: 'snapshot',
@@ -218,31 +319,36 @@ export class LocalLoopbackTransport implements SessionTransport {
       echoSentAt: 0,
       phase: 'LOBBY_BASE',
       myPlayerId: 1,
-      ackInputSeq: this.lastAckInputSeq,
+      ackInputSeq: this.lastInputSeq,
+      profileRev: this.profileRev,
       districtId: this.districtId,
       raidSeed: 0,
       raidTimeSec: 0,
       surgeStartsSec: 360,
       surgeActive: false,
+      weather: 'clear',
+      airdropEtaSec: 0,
       beaconCooldownSec: 0,
       revealLootHints: false,
       extraExtractUnlocked: false,
       players: [],
       enemies: [],
-      flares: [],
+      hazards: [],
       containers: [],
       openContainer: null,
+      lockpickPrompt: null,
       tileDiffs: [],
       lobby: {
         districtId: this.districtId,
         pin: 'SOLO',
-        hostToken: this.token,
+        hostToken: this.hostToken,
+        baseRev: this.baseRev,
         baseState: this.save.baseState,
         players: [
           {
             id: 1,
-            token: this.token,
-            name: prof.name,
+            token: this.hostToken,
+            name: this.hostName,
             ready: true,
             isHost: true,
             hp: prof.hp,
@@ -252,26 +358,20 @@ export class LocalLoopbackTransport implements SessionTransport {
             y: Math.round(pos.y * 10) / 10,
             aimAngle: Math.round(pos.aimAngle * 100) / 100,
             moving: pos.moving,
-            primaryId: prof.equipment.primary?.itemId ?? null,
-            meleeId: prof.equipment.melee?.itemId ?? null,
+            heldWeaponId: heldEntry?.itemId ?? null,
+            wFlags: heldEntry && !ITEMS[heldEntry.itemId]?.melee ? computeWeaponVisualFlags(heldEntry, false, false) : 0,
+            armorId: prof.equipment.armor?.itemId ?? null,
+            helmetId: prof.equipment.helmet?.itemId ?? null,
+            backpackGearId: prof.equipment.backpackGear?.itemId ?? null,
             nearInteract: pos.nearInteract,
           },
         ],
         claimableProfiles: [],
       },
       myProfile: cloneProfile(prof),
-      lastRaidSummary: this.lastSummary,
+      lastRaidSummary: this.lastRaidSummary,
     };
-    for (const fn of this.snapListeners) fn(snap);
-  }
-
-  private emitEvents(events: SimEvent[]): void {
-    if (events.length === 0) return;
-    for (const fn of this.eventListeners) fn(events);
-  }
-
-  private emitStatus(st: TransportConnectionState, detail?: string): void {
-    for (const fn of this.statusListeners) fn(st, detail);
+    this.emitSnapshot(snap);
   }
 
   onSnapshot(fn: (snap: SimSnapshot) => void): () => void {
@@ -284,9 +384,21 @@ export class LocalLoopbackTransport implements SessionTransport {
     return () => this.eventListeners.delete(fn);
   }
 
-  onStatus(fn: (state: TransportConnectionState, detail?: string) => void): () => void {
+  onStatus(fn: (s: TransportConnectionState, detail?: string) => void): () => void {
     this.statusListeners.add(fn);
     return () => this.statusListeners.delete(fn);
+  }
+
+  private emitSnapshot(snap: SimSnapshot): void {
+    for (const fn of this.snapListeners) fn(snap);
+  }
+
+  private emitEvents(events: SimEvent[]): void {
+    for (const fn of this.eventListeners) fn(events);
+  }
+
+  private emitStatus(s: TransportConnectionState, detail?: string): void {
+    for (const fn of this.statusListeners) fn(s, detail);
   }
 
   getTelemetry(): Partial<TelemetryStats> {
@@ -295,89 +407,57 @@ export class LocalLoopbackTransport implements SessionTransport {
       jitterMs: 0,
       snapshotHz: 20,
       simStepMs: this.lastSimStepMs,
-      modeLabel: 'SOLO_WEB',
+      modeLabel: 'SOLO WEB',
     };
   }
 }
 
-interface PendingInput {
-  seq: number;
-  moveX: number;
-  moveY: number;
-  speed: number;
-}
-
-interface EntityInterpState<T> {
-  prev: T;
-  curr: T;
-  prevTime: number;
-  currTime: number;
-}
-
 export class WsClientTransport implements SessionTransport {
-  readonly mode: 'LAN_WEB' | 'ELECTRON_HOST' | 'ELECTRON_CLIENT';
-  private url: string;
-  private httpBase: string;
-  private pin: string;
-  private tokenOverride?: string;
   private ws: WebSocket | null = null;
-  private snapListeners = new Set<(s: SimSnapshot) => void>();
-  private eventListeners = new Set<(e: SimEvent[]) => void>();
-  private statusListeners = new Set<(st: TransportConnectionState, detail?: string) => void>();
-  private closedManually = false;
-  private lastEventSeq = 0;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private snapListeners = new Set<(snap: SimSnapshot) => void>();
+  private eventListeners = new Set<(events: SimEvent[]) => void>();
+  private statusListeners = new Set<(s: TransportConnectionState, detail?: string) => void>();
 
-  private pendingInputs: PendingInput[] = [];
-  private predictedPos: { x: number; y: number } | null = null;
-  private mapCache: { key: string; map: DistrictMap } | null = null;
-  private baseMap: BaseHubMap | null = null;
-  private lastPhase: SimSnapshot['phase'] | null = null;
-  private enemyInterp = new Map<number, EntityInterpState<{ x: number; y: number; angle: number }>>();
-  private playerInterp = new Map<number, EntityInterpState<{ x: number; y: number; angle: number }>>();
-
-  private rttEwma = 0;
-  private jitterEwma = 0;
-  private lastRttSample = 0;
-  private snapCountWindow = 0;
-  private snapWindowStart = performance.now();
+  private myPlayerId = 0;
+  private rttMs = 0;
+  private jitterMs = 0;
+  private lastRtt = 0;
+  private snapCount = 0;
   private snapHz = 0;
+  private lastHzTime = performance.now();
+
+  // Bandwidth caches for delta lobby/raid snapshots
+  private cachedBaseState: BaseState | null = null;
+  private cachedProfile: PlayerProfile | null = null;
+  private cachedContainers = new Map<number, ContainerSnapshot>();
+  private cachedTileDiffs = new Map<number, TileKind>();
+
+  // Client-side prediction state
+  private pendingInputs: ClientInputCmd[] = [];
+  private predX = 0;
+  private predY = 0;
+  private predInited = false;
+  private predPhase: MatchPhase | null = null;
+  private predBaseMap = buildBaseHubMap([]);
+  private predBaseRubbleKey = '';
+  private predDistrictMapTiles: Uint8Array | null = null;
+  private predRaidKey = '';
 
   constructor(
-    mode: 'LAN_WEB' | 'ELECTRON_HOST' | 'ELECTRON_CLIENT',
-    hostAddr: string,
-    port: number,
-    pin: string,
-    tokenOverride?: string,
-  ) {
-    this.mode = mode;
-    this.pin = pin;
-    this.tokenOverride = tokenOverride;
-    this.url = `ws://${hostAddr}:${port}`;
-    this.httpBase = `http://${hostAddr}:${port}`;
-  }
+    public readonly mode: 'LAN_WEB' | 'ELECTRON_HOST' | 'ELECTRON_CLIENT',
+    private wsUrl: string,
+    private pin: string,
+    private playerToken: string,
+    private playerName: string,
+  ) {}
 
   async connect(): Promise<void> {
-    this.closedManually = false;
-    this.emitStatus('connecting', 'Подключение к серверу...');
-    await this.openSocket();
-  }
-
-  private async openSocket(): Promise<void> {
+    this.emitStatus('connecting');
     return new Promise((resolve, reject) => {
       let settled = false;
-      const ws = new WebSocket(this.url);
+      const ws = new WebSocket(this.wsUrl);
       this.ws = ws;
-
-      const timeout = window.setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try {
-            ws.close();
-          } catch {}
-          void this.diagnoseFailure('Таймаут подключения. Проверьте Wi-Fi/хотспот и брандмауэр Windows («Частная сеть»).');
-          reject(new Error('TIMEOUT'));
-        }
-      }, 6000);
 
       ws.onopen = () => {
         ws.send(
@@ -386,350 +466,266 @@ export class WsClientTransport implements SessionTransport {
             protocolVersion: PROTOCOL_VERSION,
             contentHash: CONTENT_HASH,
             pin: this.pin,
-            playerToken: this.tokenOverride ?? getPlayerToken(),
-            name: getStoredPlayerName(),
+            playerToken: this.playerToken,
+            name: this.playerName,
           }),
         );
       };
 
       ws.onmessage = (ev) => {
-        let msg: Record<string, unknown>;
+        let msg: ServerWireMsg;
         try {
-          msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          msg = JSON.parse(String(ev.data)) as ServerWireMsg;
         } catch {
           return;
         }
 
         if (msg.t === 'welcome') {
-          window.clearTimeout(timeout);
+          this.myPlayerId = msg.playerId;
           settled = true;
-          this.lastEventSeq = 0;
           this.emitStatus('connected');
+          this.startPing();
           resolve();
           return;
         }
 
         if (msg.t === 'reject') {
-          window.clearTimeout(timeout);
-          settled = true;
-          this.closedManually = true;
-          const reason = String(msg.reason || 'Подключение отклонено');
-          this.emitStatus('error', reason);
-          reject(new Error(reason));
+          this.emitStatus('error', msg.reason);
+          if (!settled) {
+            settled = true;
+            reject(new Error(msg.reason));
+          }
+          ws.close();
+          return;
+        }
+
+        if (msg.t === 'pong') {
+          const rtt = Math.max(0, Date.now() - msg.sentAt);
+          this.jitterMs = Math.round(Math.abs(rtt - this.lastRtt) * 0.4 + this.jitterMs * 0.6);
+          this.lastRtt = rtt;
+          this.rttMs = rtt;
           return;
         }
 
         if (msg.t === 'events') {
-          const list = (msg.events as SimEvent[]).filter((e) => {
-            if (e.seq <= this.lastEventSeq) return false;
-            this.lastEventSeq = e.seq;
-            return true;
-          });
-          if (list.length > 0) {
-            for (const fn of this.eventListeners) fn(list);
+          for (const e of msg.events) {
+            if (e.type === 'DOOR_TOGGLED') {
+              this.cachedTileDiffs.set(e.ty * MAP_SIZE + e.tx, e.tile);
+              if (this.predDistrictMapTiles) {
+                this.predDistrictMapTiles[e.ty * MAP_SIZE + e.tx] = e.tile;
+              }
+            } else if (e.type === 'CONTAINER_UPDATED') {
+              this.cachedContainers.set(e.container.id, e.container);
+            }
           }
+          for (const fn of this.eventListeners) fn(msg.events);
           return;
         }
 
         if (msg.t === 'snapshot') {
-          this.handleSnapshot(msg as unknown as SimSnapshot);
+          this.snapCount++;
+          const now = performance.now();
+          if (now - this.lastHzTime >= 1000) {
+            this.snapHz = this.snapCount;
+            this.snapCount = 0;
+            this.lastHzTime = now;
+          }
+
+          const hydrated = this.hydrateAndReconcile(msg);
+          for (const fn of this.snapListeners) fn(hydrated);
         }
       };
 
       ws.onerror = () => {
         if (!settled) {
-          window.clearTimeout(timeout);
           settled = true;
-          void this.diagnoseFailure('Не удалось подключиться к хосту. Убедитесь, что игра запущена и порт не заблокирован.');
-          reject(new Error('WS_ERROR'));
+          this.emitStatus('error', 'Не удалось подключиться к хосту по сети.');
+          reject(new Error('WebSocket connection error'));
         }
       };
 
       ws.onclose = () => {
-        window.clearTimeout(timeout);
-        if (this.closedManually) {
-          this.emitStatus('disconnected');
-          return;
-        }
-        if (settled) {
-          // Dropped mid-session -> try seamless auto-reconnect
-          this.emitStatus('connecting', 'Потеряна связь — переподключение...');
-          window.setTimeout(() => {
-            if (!this.closedManually) void this.openSocket().catch(() => {});
-          }, 1500);
-        }
+        this.stopPing();
+        if (settled) this.emitStatus('disconnected', 'Связь с хостом потеряна');
       };
     });
   }
 
-  private async diagnoseFailure(fallback: string): Promise<void> {
-    try {
-      const ctrl = new AbortController();
-      const t = window.setTimeout(() => ctrl.abort(), 2000);
-      const res = await fetch(`${this.httpBase}/healthz`, { signal: ctrl.signal });
-      window.clearTimeout(t);
-      if (res.ok) {
-        const hz = (await res.json()) as HealthzResponse;
-        if (hz.protocolVersion !== PROTOCOL_VERSION || hz.contentHash !== CONTENT_HASH) {
-          this.emitStatus('error', `Разные версии игры у хоста и клиента (протокол ${hz.protocolVersion} vs ${PROTOCOL_VERSION}).`);
-          return;
-        }
-        if (hz.players >= hz.maxPlayers) {
-          this.emitStatus('error', 'Лобби заполнено (4/4).');
-          return;
-        }
-      }
-    } catch {
-      // Unreachable -> firewall or AP isolation
-    }
-    this.emitStatus('error', fallback);
-  }
-
   disconnect(): void {
-    this.closedManually = true;
+    this.stopPing();
     if (this.ws) {
       try {
         this.ws.close();
       } catch {}
       this.ws = null;
     }
+    this.pendingInputs = [];
+    this.predInited = false;
     this.emitStatus('disconnected');
   }
 
   sendInput(cmd: ClientInputCmd): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(cmd));
-    }
-    // Client-side local prediction at fixed 50 ms step
-    if (this.predictedPos) {
-      if (this.lastPhase === 'RAID_ACTIVE' && this.mapCache) {
-        const speed = cmd.mask & 1 ? 118 : cmd.mask & 2 ? 44 : 76;
-        this.predictedPos = stepPlayerMove(
-          this.mapCache.map.tiles,
-          this.predictedPos.x,
-          this.predictedPos.y,
-          cmd.moveX,
-          cmd.moveY,
-          speed,
-          0.05,
-          5.5,
-        );
-        this.pendingInputs.push({ seq: cmd.inputSeq, moveX: cmd.moveX, moveY: cmd.moveY, speed });
-        if (this.pendingInputs.length > 40) this.pendingInputs.shift();
-      } else if (this.lastPhase === 'LOBBY_BASE' && this.baseMap) {
-        const speed = cmd.mask & 1 ? 115 : 82;
-        this.predictedPos = stepPlayerMove(
-          this.baseMap.tiles,
-          this.predictedPos.x,
-          this.predictedPos.y,
-          cmd.moveX,
-          cmd.moveY,
-          speed,
-          0.05,
-          5.5,
-        );
-        this.pendingInputs.push({ seq: cmd.inputSeq, moveX: cmd.moveX, moveY: cmd.moveY, speed });
-        if (this.pendingInputs.length > 40) this.pendingInputs.shift();
-      }
-    }
+    if (!this.ws || this.ws.readyState !== 1) return;
+    this.pendingInputs.push(cmd);
+    if (this.pendingInputs.length > 40) this.pendingInputs.shift();
+    this.ws.send(JSON.stringify(cmd));
   }
 
   sendAction(action: ClientActionMsg): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(action));
-    }
+    if (!this.ws || this.ws.readyState !== 1) return;
+    this.ws.send(JSON.stringify(action));
   }
 
-  private getMap(snap: SimSnapshot): DistrictMap {
-    const key = `${snap.districtId}:${snap.raidSeed}:${snap.extraExtractUnlocked ? 1 : 0}`;
-    if (!this.mapCache || this.mapCache.key !== key) {
-      this.mapCache = {
-        key,
-        map: buildDistrictMap(snap.districtId, snap.raidSeed, snap.extraExtractUnlocked),
-      };
-    }
-    for (const [idx, tile] of snap.tileDiffs) {
-      this.mapCache.map.tiles[idx] = tile;
-    }
-    return this.mapCache.map;
-  }
-
-  private handleSnapshot(snap: SimSnapshot): void {
-    const now = performance.now();
-    this.snapCountWindow++;
-    if (now - this.snapWindowStart >= 1000) {
-      this.snapHz = this.snapCountWindow;
-      this.snapCountWindow = 0;
-      this.snapWindowStart = now;
-    }
-
-    if (snap.echoSentAt > 0) {
-      const rtt = Math.max(0, Date.now() - snap.echoSentAt);
-      const diff = Math.abs(rtt - this.lastRttSample);
-      this.lastRttSample = rtt;
-      this.rttEwma = this.rttEwma === 0 ? rtt : this.rttEwma * 0.8 + rtt * 0.2;
-      this.jitterEwma = this.jitterEwma * 0.8 + diff * 0.2;
-    }
-
-    if (snap.full || snap.phase !== this.lastPhase) {
-      this.enemyInterp.clear();
-      this.playerInterp.clear();
-      this.pendingInputs = [];
-      this.predictedPos = null;
-      this.lastPhase = snap.phase;
+  private hydrateAndReconcile(snap: SimSnapshot): SimSnapshot {
+    if (snap.myProfile) this.cachedProfile = snap.myProfile;
+    if (snap.lobby?.baseState) {
+      this.cachedBaseState = snap.lobby.baseState;
+      const key = [...snap.lobby.baseState.rubbleCleared].sort().join(',');
+      if (key !== this.predBaseRubbleKey) {
+        this.predBaseRubbleKey = key;
+        applyBaseRubbleToTiles(this.predBaseMap.tiles, snap.lobby.baseState.rubbleCleared);
+      }
     }
 
     if (snap.phase === 'RAID_ACTIVE') {
-      const map = this.getMap(snap);
-      const me = snap.players.find((p) => p.id === snap.myPlayerId);
-      if (me && me.status === 'IN_RAID') {
-        this.pendingInputs = this.pendingInputs.filter((i) => i.seq > snap.ackInputSeq);
-        let rx = me.x;
-        let ry = me.y;
-        for (const inp of this.pendingInputs) {
-          const p = stepPlayerMove(map.tiles, rx, ry, inp.moveX, inp.moveY, inp.speed, 0.05, 5.5);
-          rx = p.x;
-          ry = p.y;
-        }
-        if (!this.predictedPos || Math.hypot(rx - this.predictedPos.x, ry - this.predictedPos.y) > 4) {
-          this.predictedPos = { x: rx, y: ry };
-        }
-      } else {
-        this.predictedPos = null;
+      const rKey = `${snap.districtId}:${snap.raidSeed}:${snap.extraExtractUnlocked ? 1 : 0}`;
+      if (rKey !== this.predRaidKey) {
+        this.predRaidKey = rKey;
+        this.predDistrictMapTiles = new Uint8Array(
+          buildDistrictMap(snap.districtId, snap.raidSeed, snap.extraExtractUnlocked).tiles,
+        );
+        this.cachedTileDiffs.clear();
+        this.cachedContainers.clear();
       }
+      if (snap.full) {
+        this.cachedTileDiffs.clear();
+        for (const [idx, tile] of snap.tileDiffs) {
+          this.cachedTileDiffs.set(idx, tile);
+          if (this.predDistrictMapTiles && idx >= 0 && idx < this.predDistrictMapTiles.length) {
+            this.predDistrictMapTiles[idx] = tile;
+          }
+        }
+        this.cachedContainers.clear();
+        for (const c of snap.containers) this.cachedContainers.set(c.id, c);
+      }
+    }
 
-      // Update remote interpolation maps and prune missing enemies immediately
-      const seenEnemies = new Set<number>();
-      for (const e of snap.enemies) {
-        seenEnemies.add(e.id);
-        const existing = this.enemyInterp.get(e.id);
-        const cur = { x: e.x, y: e.y, angle: e.angle };
-        if (!existing) {
-          this.enemyInterp.set(e.id, { prev: cur, curr: cur, prevTime: now, currTime: now });
-        } else {
-          existing.prev = existing.curr;
-          existing.prevTime = existing.currTime;
-          existing.curr = cur;
-          existing.currTime = now;
-        }
-      }
-      for (const id of this.enemyInterp.keys()) {
-        if (!seenEnemies.has(id)) this.enemyInterp.delete(id);
-      }
+    // Reconcile pending inputs for local player
+    this.pendingInputs = this.pendingInputs.filter((c) => c.inputSeq > snap.ackInputSeq);
+    if (snap.phase !== this.predPhase) {
+      this.predPhase = snap.phase;
+      this.predInited = false;
+      this.pendingInputs = [];
+    }
 
-      const seenPlayers = new Set<number>();
-      for (const p of snap.players) {
-        seenPlayers.add(p.id);
-        if (p.id === snap.myPlayerId) continue;
-        const existing = this.playerInterp.get(p.id);
-        const cur = { x: p.x, y: p.y, angle: p.aimAngle };
-        if (!existing) {
-          this.playerInterp.set(p.id, { prev: cur, curr: cur, prevTime: now, currTime: now });
-        } else {
-          existing.prev = existing.curr;
-          existing.prevTime = existing.currTime;
-          existing.curr = cur;
-          existing.currTime = now;
-        }
-      }
-      for (const id of this.playerInterp.keys()) {
-        if (!seenPlayers.has(id)) this.playerInterp.delete(id);
-      }
-    } else if (snap.phase === 'LOBBY_BASE' && snap.lobby) {
-      if (!this.baseMap) this.baseMap = buildBaseHubMap();
-      const me = snap.lobby.players.find((p) => p.id === snap.myPlayerId);
+    const hydrated: SimSnapshot = {
+      ...snap,
+      myProfile: snap.myProfile ?? this.cachedProfile,
+      containers: snap.phase === 'RAID_ACTIVE' ? [...this.cachedContainers.values()] : snap.containers,
+      tileDiffs: snap.phase === 'RAID_ACTIVE' ? [...this.cachedTileDiffs.entries()] : snap.tileDiffs,
+      lobby: snap.lobby
+        ? {
+            ...snap.lobby,
+            baseState: snap.lobby.baseState ?? this.cachedBaseState,
+          }
+        : null,
+    };
+
+    const pid = snap.myPlayerId || this.myPlayerId;
+    if (snap.phase === 'LOBBY_BASE' && hydrated.lobby) {
+      const me = hydrated.lobby.players.find((p) => p.id === pid);
       if (me) {
-        this.pendingInputs = this.pendingInputs.filter((i) => i.seq > snap.ackInputSeq);
         let rx = me.x;
         let ry = me.y;
-        for (const inp of this.pendingInputs) {
-          const p = stepPlayerMove(this.baseMap.tiles, rx, ry, inp.moveX, inp.moveY, inp.speed, 0.05, 5.5);
-          rx = p.x;
-          ry = p.y;
+        for (const cmd of this.pendingInputs) {
+          const speed = cmd.mask & InputMask.SPRINT ? BASE_SPRINT_SPEED : BASE_WALK_SPEED;
+          const res = stepPlayerMove(this.predBaseMap.tiles, rx, ry, cmd.moveX, cmd.moveY, speed, TICK_DT, PLAYER_RADIUS);
+          rx = res.x;
+          ry = res.y;
         }
-        if (!this.predictedPos || Math.hypot(rx - this.predictedPos.x, ry - this.predictedPos.y) > 4) {
-          this.predictedPos = { x: rx, y: ry };
-        }
-      }
-
-      const seenLobby = new Set<number>();
-      for (const p of snap.lobby.players) {
-        seenLobby.add(p.id);
-        if (p.id === snap.myPlayerId) continue;
-        const existing = this.playerInterp.get(p.id);
-        const cur = { x: p.x, y: p.y, angle: p.aimAngle };
-        if (!existing) {
-          this.playerInterp.set(p.id, { prev: cur, curr: cur, prevTime: now, currTime: now });
+        if (!this.predInited) {
+          this.predX = rx;
+          this.predY = ry;
+          this.predInited = true;
         } else {
-          existing.prev = existing.curr;
-          existing.prevTime = existing.currTime;
-          existing.curr = cur;
-          existing.currTime = now;
+          const err = Math.hypot(rx - this.predX, ry - this.predY);
+          if (err > PREDICT_SNAP_TOLERANCE_PX * 4) {
+            this.predX = rx;
+            this.predY = ry;
+          } else {
+            this.predX += (rx - this.predX) * 0.45;
+            this.predY += (ry - this.predY) * 0.45;
+          }
         }
       }
-      for (const id of this.playerInterp.keys()) {
-        if (!seenLobby.has(id)) this.playerInterp.delete(id);
+    } else if (snap.phase === 'RAID_ACTIVE' && this.predDistrictMapTiles) {
+      const me = hydrated.players.find((p) => p.id === pid);
+      if (me && (me.status === 'IN_RAID' || me.status === 'DOWNED')) {
+        let rx = me.x;
+        let ry = me.y;
+        let st = me.stamina;
+        for (const cmd of this.pendingInputs) {
+          const mv = computePlayerMoveSpeed({
+            baseMode: false,
+            downed: me.status === 'DOWNED',
+            sneaking: Boolean(cmd.mask & InputMask.SNEAK),
+            wantsSprint: Boolean(cmd.mask & InputMask.SPRINT),
+            stamina: st,
+            staminaCooldownSec: 0,
+            statusFlags: me.statusFlags,
+          });
+          if (mv.sprinting) st = Math.max(0, st - 22 * TICK_DT);
+          const res = stepPlayerMove(
+            this.predDistrictMapTiles,
+            rx,
+            ry,
+            cmd.moveX,
+            cmd.moveY,
+            mv.speed,
+            TICK_DT,
+            PLAYER_RADIUS,
+          );
+          rx = res.x;
+          ry = res.y;
+        }
+        if (!this.predInited) {
+          this.predX = rx;
+          this.predY = ry;
+          this.predInited = true;
+        } else {
+          const err = Math.hypot(rx - this.predX, ry - this.predY);
+          if (err > PREDICT_SNAP_TOLERANCE_PX * 3) {
+            this.predX = rx;
+            this.predY = ry;
+          } else {
+            this.predX += (rx - this.predX) * 0.45;
+            this.predY += (ry - this.predY) * 0.45;
+          }
+        }
       }
     }
 
-    for (const fn of this.snapListeners) fn(snap);
+    return hydrated;
   }
 
-  /** Returns interpolated snapshot copy for smooth 60+ FPS rendering over 20 Hz network ticks. */
-  interpolateSnapshot(snap: SimSnapshot): SimSnapshot {
-    const renderTime = performance.now() - 80;
-    if (snap.phase === 'LOBBY_BASE' && snap.lobby) {
-      const players = snap.lobby.players.map((p) => {
-        if (p.id === snap.myPlayerId && this.predictedPos) {
-          return { ...p, x: this.predictedPos.x, y: this.predictedPos.y };
-        }
-        const interp = this.playerInterp.get(p.id);
-        if (!interp) return p;
-        const span = Math.max(1, interp.currTime - interp.prevTime);
-        const t = Math.max(0, Math.min(1, (renderTime - interp.prevTime) / span));
-        return {
-          ...p,
-          x: interp.prev.x + (interp.curr.x - interp.prev.x) * t,
-          y: interp.prev.y + (interp.curr.y - interp.prev.y) * t,
-        };
-      });
-      return { ...snap, lobby: { ...snap.lobby, players } };
-    }
+  getPredictedPosition(): { x: number; y: number } | null {
+    return this.predInited ? { x: this.predX, y: this.predY } : null;
+  }
 
-    if (snap.phase !== 'RAID_ACTIVE') return snap;
-
-    const players: PlayerSnapshot[] = snap.players.map((p) => {
-      if (p.id === snap.myPlayerId && this.predictedPos && p.status === 'IN_RAID') {
-        return { ...p, x: this.predictedPos.x, y: this.predictedPos.y };
+  private startPing(): void {
+    this.stopPing();
+    this.pingTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === 1) {
+        this.ws.send(JSON.stringify({ t: 'ping', sentAt: Date.now() }));
       }
-      const interp = this.playerInterp.get(p.id);
-      if (!interp) return p;
-      const span = Math.max(1, interp.currTime - interp.prevTime);
-      const t = Math.max(0, Math.min(1, (renderTime - interp.prevTime) / span));
-      return {
-        ...p,
-        x: interp.prev.x + (interp.curr.x - interp.prev.x) * t,
-        y: interp.prev.y + (interp.curr.y - interp.prev.y) * t,
-      };
-    });
-
-    const enemies = snap.enemies.map((e) => {
-      const interp = this.enemyInterp.get(e.id);
-      if (!interp) return e;
-      const span = Math.max(1, interp.currTime - interp.prevTime);
-      const t = Math.max(0, Math.min(1, (renderTime - interp.prevTime) / span));
-      return {
-        ...e,
-        x: interp.prev.x + (interp.curr.x - interp.prev.x) * t,
-        y: interp.prev.y + (interp.curr.y - interp.prev.y) * t,
-      };
-    });
-
-    return { ...snap, players, enemies };
+    }, 1500);
   }
 
-  private emitStatus(st: TransportConnectionState, detail?: string): void {
-    for (const fn of this.statusListeners) fn(st, detail);
+  private stopPing(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
   }
 
   onSnapshot(fn: (snap: SimSnapshot) => void): () => void {
@@ -742,19 +738,22 @@ export class WsClientTransport implements SessionTransport {
     return () => this.eventListeners.delete(fn);
   }
 
-  onStatus(fn: (state: TransportConnectionState, detail?: string) => void): () => void {
+  onStatus(fn: (s: TransportConnectionState, detail?: string) => void): () => void {
     this.statusListeners.add(fn);
     return () => this.statusListeners.delete(fn);
   }
 
+  private emitStatus(s: TransportConnectionState, detail?: string): void {
+    for (const fn of this.statusListeners) fn(s, detail);
+  }
+
   getTelemetry(): Partial<TelemetryStats> {
     return {
-      rttMs: Math.round(this.rttEwma),
-      jitterMs: Math.round(this.jitterEwma),
+      rttMs: this.rttMs,
+      jitterMs: this.jitterMs,
       snapshotHz: this.snapHz,
-      modeLabel: this.mode,
+      simStepMs: 0,
+      modeLabel: this.mode === 'ELECTRON_HOST' ? 'LAN ХОСТ' : this.mode === 'ELECTRON_CLIENT' ? 'LAN КЛИЕНТ' : 'LAN WEB',
     };
   }
 }
-
-export { ITEMS };

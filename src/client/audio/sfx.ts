@@ -1,4 +1,4 @@
-// Procedural Web Audio API synthesizer with spatial stereo panning and click-to-unlock gate.
+// Procedural Web Audio API synthesizer with 48px-scaled spatial stereo panning.
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
@@ -54,14 +54,14 @@ export class SoundEngine {
     sy: number,
     lx: number,
     ly: number,
-    maxDist = 340,
+    maxDist = 1020,
   ): { gain: number; pan: number } {
     const dx = sx - lx;
     const dy = sy - ly;
     const dist = Math.hypot(dx, dy);
     if (dist > maxDist) return { gain: 0, pan: 0 };
     const gain = Math.max(0.05, 1 - dist / maxDist);
-    const pan = Math.max(-0.85, Math.min(0.85, dx / 180));
+    const pan = Math.max(-0.85, Math.min(0.85, dx / 540));
     return { gain, pan };
   }
 
@@ -128,59 +128,105 @@ export class SoundEngine {
     osc.stop(now + duration + 0.02);
   }
 
-  playShot(weaponId: string, sx: number, sy: number, lx: number, ly: number): void {
-    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 440);
+  playShot(weaponId: string, sx: number, sy: number, lx: number, ly: number, suppressed = false): void {
+    const isSupp = suppressed || weaponId === 'silenced_pistol' || weaponId === 'as_val';
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, isSupp ? 780 : 1350);
     if (gain <= 0) return;
-    if (weaponId === 'silenced_pistol') {
-      this.playNoise(0.09, 'bandpass', 1800, 0.25 * gain, pan);
-      this.playTone(220, 70, 0.07, 'triangle', 0.16 * gain, pan);
-    } else if (weaponId === 'shotgun') {
-      this.playNoise(0.28, 'lowpass', 1100, 0.65 * gain, pan);
-      this.playTone(130, 32, 0.18, 'sawtooth', 0.4 * gain, pan);
-    } else {
-      this.playNoise(0.16, 'bandpass', 1400, 0.5 * gain, pan);
-      this.playTone(190, 48, 0.12, 'sawtooth', 0.3 * gain, pan);
+
+    if (isSupp) {
+      this.playNoise(0.08, 'bandpass', 2100, 0.22 * gain, pan);
+      this.playTone(250, 75, 0.07, 'triangle', 0.14 * gain, pan);
+      return;
     }
+
+    if (weaponId === 'sawed_off' || weaponId === 'toz106' || weaponId === 'pump_shotgun' || weaponId === 'saiga12') {
+      this.playNoise(0.28, 'lowpass', 1050, 0.65 * gain, pan);
+      this.playTone(125, 30, 0.19, 'sawtooth', 0.4 * gain, pan);
+      return;
+    }
+
+    if (weaponId === 'svd' || weaponId === 'mosin' || weaponId === 'vpo215' || weaponId === 'scar_h' || weaponId === 'akm') {
+      this.playNoise(0.21, 'bandpass', 1550, 0.58 * gain, pan);
+      this.playTone(230, 40, 0.16, 'sawtooth', 0.36 * gain, pan);
+      return;
+    }
+
+    this.playNoise(0.14, 'bandpass', 1450, 0.45 * gain, pan);
+    this.playTone(190, 52, 0.11, 'sawtooth', 0.28 * gain, pan);
   }
 
   playMelee(sx: number, sy: number, lx: number, ly: number): void {
-    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 240);
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 720);
     if (gain <= 0) return;
-    this.playNoise(0.08, 'bandpass', 900, 0.2 * gain, pan);
-    this.playTone(160, 60, 0.08, 'triangle', 0.14 * gain, pan);
+    this.playNoise(0.08, 'bandpass', 900, 0.22 * gain, pan);
+    this.playTone(165, 62, 0.08, 'triangle', 0.15 * gain, pan);
   }
 
   playFootstep(sx: number, sy: number, lx: number, ly: number, radius: number): void {
     if (!this.throttle('step', 120)) return;
-    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 190);
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 570);
     if (gain <= 0) return;
-    const scale = radius > 80 ? 0.14 : radius < 25 ? 0.03 : 0.07;
+    const scale = radius > 240 ? 0.14 : radius < 75 ? 0.03 : 0.075;
     this.playNoise(0.045, 'lowpass', 480, scale * gain, pan);
   }
 
   playDoor(sx: number, sy: number, lx: number, ly: number, glass: boolean): void {
-    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 320);
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 960);
     if (gain <= 0) return;
     if (glass) {
-      this.playNoise(0.22, 'highpass', 2600, 0.35 * gain, pan);
-      this.playTone(1100, 420, 0.12, 'square', 0.08 * gain, pan);
+      this.playNoise(0.24, 'highpass', 2700, 0.36 * gain, pan);
+      this.playTone(1120, 420, 0.13, 'square', 0.08 * gain, pan);
     } else {
-      this.playTone(140, 95, 0.14, 'triangle', 0.18 * gain, pan);
+      this.playTone(145, 92, 0.14, 'triangle', 0.18 * gain, pan);
     }
   }
 
-  playHit(isPlayer: boolean, sx: number, sy: number, lx: number, ly: number): void {
-    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 320);
+  playHit(isPlayer: boolean, sx: number, sy: number, lx: number, ly: number, armored = false): void {
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 960);
     if (gain <= 0) return;
     if (isPlayer) {
-      this.playTone(95, 38, 0.18, 'sawtooth', 0.35 * gain, pan);
+      this.playTone(92, 36, 0.19, 'sawtooth', 0.35 * gain, pan);
+    } else if (armored) {
+      this.playTone(1850, 740, 0.09, 'triangle', 0.18 * gain, pan);
+      this.playNoise(0.05, 'highpass', 2400, 0.16 * gain, pan);
     } else {
-      this.playNoise(0.07, 'lowpass', 750, 0.22 * gain, pan);
+      this.playNoise(0.075, 'lowpass', 780, 0.24 * gain, pan);
     }
+  }
+
+  playExplosion(sx: number, sy: number, lx: number, ly: number, kind: 'frag' | 'flashbang' | 'molotov'): void {
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 1650);
+    if (gain <= 0) return;
+    if (kind === 'molotov') {
+      this.playNoise(0.26, 'highpass', 1800, 0.38 * gain, pan);
+      this.playNoise(0.42, 'lowpass', 420, 0.45 * gain, pan);
+    } else {
+      this.playNoise(0.48, 'lowpass', 380, 0.85 * gain, pan);
+      this.playTone(110, 24, 0.35, 'sawtooth', 0.55 * gain, pan);
+    }
+  }
+
+  playJamClick(sx: number, sy: number, lx: number, ly: number): void {
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 600);
+    if (gain <= 0) return;
+    this.playTone(1450, 920, 0.045, 'square', 0.14 * gain, pan);
+  }
+
+  playLockpick(success: boolean): void {
+    if (success) {
+      this.playTone(620, 980, 0.11, 'triangle', 0.18, 0);
+    } else {
+      this.playTone(210, 140, 0.12, 'sawtooth', 0.15, 0);
+    }
+  }
+
+  playGeigerTick(): void {
+    if (!this.throttle('geiger', 95)) return;
+    this.playNoise(0.018, 'highpass', 3600, 0.12, 0);
   }
 
   playDecoyPing(sx: number, sy: number, lx: number, ly: number): void {
-    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 380);
+    const { gain, pan } = this.spatialGainAndPan(sx, sy, lx, ly, 1140);
     if (gain <= 0) return;
     this.playTone(980, 1340, 0.14, 'sine', 0.22 * gain, pan);
   }

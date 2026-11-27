@@ -7,6 +7,9 @@ import { extname, join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   CONTENT_HASH,
+  DEFAULT_RESPAWN_HP,
+  DISTRICTS,
+  ITEMS,
   PROTOCOL_VERSION,
   RECONNECT_GRACE_MS,
   TICK_MS,
@@ -31,6 +34,7 @@ import {
   applyBaseAction,
   buildRaidManifest,
   cloneProfile,
+  computeWeaponVisualFlags,
   createDefaultSave,
   getOrCreateProfile,
   settlePlayerOutcome,
@@ -190,6 +194,9 @@ interface ClientSlot {
   disconnectedAt: number | null;
   needFullSync: boolean;
   lastLobbySeq: number;
+  profileRev: number;
+  lastSentProfileRev: number;
+  lastSentBaseRev: number;
   lastSummary: SimSnapshot['lastRaidSummary'];
 }
 
@@ -221,6 +228,7 @@ export class LanHostServer {
   private raid: RaidEngine | null = null;
   private baseHub = new BaseHubSim();
   private baseHubDirty = false;
+  private baseRev = 1;
   private slots: ClientSlot[] = [];
   private nextPlayerId = 1;
   private failedPinCooldown = new Map<string, { fails: number; until: number }>();
@@ -240,6 +248,7 @@ export class LanHostServer {
     } else {
       this.save = createDefaultSave(opts.hostToken, opts.hostName);
     }
+    this.baseHub.syncRubble(this.save.baseState.rubbleCleared);
   }
 
   getPhase(): MatchPhase {
@@ -451,6 +460,8 @@ export class LanHostServer {
           slot.alive = true;
           slot.disconnectedAt = null;
           slot.needFullSync = true;
+          slot.lastSentBaseRev = 0;
+          slot.lastSentProfileRev = 0;
           this.raid?.setPlayerDisconnected(slot.id, false);
         } else {
           if (this.phase !== 'LOBBY_BASE') {
@@ -478,6 +489,9 @@ export class LanHostServer {
             disconnectedAt: null,
             needFullSync: true,
             lastLobbySeq: 0,
+            profileRev: 1,
+            lastSentProfileRev: 0,
+            lastSentBaseRev: 0,
             lastSummary: null,
           };
           this.slots.push(slot);
@@ -526,9 +540,21 @@ export class LanHostServer {
         return;
       }
       if (cmd && this.phase === 'LOBBY_BASE') {
-        this.baseHub.stepPlayer(slot.id, cmd);
+        const prof = getOrCreateProfile(this.save, slot.token, slot.name);
+        const mods = this.save.baseState.modules;
+        const rangeAllowed = !mods.shooting_range.destroyed && mods.shooting_range.level > 0;
+        const equippedGun =
+          cmd.activeSlot === 0 ? prof.equipment.primary : cmd.activeSlot === 1 ? prof.equipment.secondary : null;
+        const hubEvents: SimEvent[] = [];
+        this.baseHub.stepPlayer(slot.id, cmd, rangeAllowed, equippedGun, (ev) => hubEvents.push(ev));
         slot.lastLobbySeq = cmd.inputSeq;
         this.baseHubDirty = true;
+        if (hubEvents.length > 0) {
+          const payload = JSON.stringify({ t: 'events', events: hubEvents });
+          for (const s of this.slots) {
+            if (s.connected && s.ws && s.ws.readyState === 1) s.ws.send(payload);
+          }
+        }
         return;
       }
 
@@ -560,6 +586,7 @@ export class LanHostServer {
     if (action.action === 'SET_NAME') {
       slot.name = action.name;
       getOrCreateProfile(this.save, slot.token, slot.name);
+      slot.profileRev++;
       this.broadcastSnapshots(false);
       return;
     }
@@ -593,7 +620,29 @@ export class LanHostServer {
       return;
     }
 
+    if (action.action === 'TRIGGER_PRESTIGE' && !slot.isHost && action.wipeBunker) {
+      if (slot.ws?.readyState === 1) {
+        const ev: SimEvent = {
+          seq: Date.now(),
+          tick: 0,
+          type: 'TOAST',
+          text: 'Только хост может сбросить общий бункер.',
+          tone: 'warn',
+        };
+        slot.ws.send(JSON.stringify({ t: 'events', events: [ev] }));
+      }
+      return;
+    }
+
     const res = applyBaseAction(this.save, slot.token, action);
+    if (res.ok) {
+      this.baseRev++;
+      slot.profileRev++;
+      if (action.action === 'TRIGGER_PRESTIGE') {
+        for (const s of this.slots) s.profileRev++;
+      }
+      this.baseHub.syncRubble(this.save.baseState.rubbleCleared);
+    }
     try {
       this.opts.saveStore?.write(this.save);
     } catch {}
@@ -628,14 +677,17 @@ export class LanHostServer {
     this.raid = new RaidEngine(manifest, {
       onPlayerSettled: (delta: RaidOutcomeDelta) => {
         const gained = settlePlayerOutcome(this.save, delta);
+        this.baseRev++;
         try {
           this.opts.saveStore?.write(this.save);
         } catch {}
         const s = this.slots.find((x) => x.token === delta.token);
         if (s) {
+          s.profileRev++;
           s.lastSummary = {
             extracted: delta.extracted,
             kills: delta.kills,
+            bossKills: delta.bossKills,
             lootGained: gained,
             reason: delta.extracted ? 'Успешная эвакуация' : 'Погиб в рейде',
           };
@@ -645,9 +697,14 @@ export class LanHostServer {
       onRaidFinished: () => {
         this.raid = null;
         this.phase = 'LOBBY_BASE';
+        this.baseRev++;
+        this.baseHub.syncRubble(this.save.baseState.rubbleCleared);
         for (const s of this.slots) {
           s.ready = s.isHost;
           s.needFullSync = true;
+          s.profileRev++;
+          s.lastSentBaseRev = 0;
+          s.lastSentProfileRev = 0;
         }
         this.slots = this.slots.filter((s) => s.connected || s.isHost);
         this.broadcastSnapshots(true);
@@ -677,11 +734,18 @@ export class LanHostServer {
           rp.settled = true;
           settlePlayerOutcome(this.save, {
             token: rp.token,
+            districtId: this.districtId,
             extracted: false,
-            hpAfter: 40,
+            hpAfter: DEFAULT_RESPAWN_HP,
             kills: rp.kills,
+            killsByKind: rp.killsByKind,
+            bossKills: rp.bossKills,
+            survivedSurge: false,
+            traumaAfter: { bleed: 0, fracture: false, radiation: 0, hunger: 65, thirst: 65 },
             finalProfile: cloneProfile(rp.profile),
           });
+          s.profileRev++;
+          this.baseRev++;
           try {
             this.opts.saveStore?.write(this.save);
           } catch {}
@@ -720,13 +784,13 @@ export class LanHostServer {
         const snap = this.raid.buildSnapshotForPlayer(s.id, isFull);
         s.ws.send(JSON.stringify(snap));
       } else {
-        const snap = this.buildLobbySnapshot(s);
+        const snap = this.buildLobbySnapshot(s, isFull);
         s.ws.send(JSON.stringify(snap));
       }
     }
   }
 
-  private buildLobbySnapshot(viewer: ClientSlot): SimSnapshot {
+  private buildLobbySnapshot(viewer: ClientSlot, forceFull: boolean): SimSnapshot {
     const prof = getOrCreateProfile(this.save, viewer.token, viewer.name);
     const activeTokens = new Set(this.slots.map((s) => s.token));
     const claimableProfiles = Object.values(this.save.profiles)
@@ -737,40 +801,57 @@ export class LanHostServer {
         gearCount: p.backpack.filter(Boolean).length + (p.equipment.primary ? 1 : 0) + (p.equipment.armor ? 1 : 0),
       }));
 
+    const sendBase = forceFull || this.baseRev !== viewer.lastSentBaseRev;
+    const sendProfile = forceFull || viewer.profileRev !== viewer.lastSentProfileRev;
+    if (sendBase) viewer.lastSentBaseRev = this.baseRev;
+    if (sendProfile) viewer.lastSentProfileRev = viewer.profileRev;
+
     return {
       t: 'snapshot',
-      full: true,
+      full: sendBase,
       tick: 0,
       serverTimeMs: Date.now(),
       echoSentAt: 0,
       phase: 'LOBBY_BASE',
       myPlayerId: viewer.id,
       ackInputSeq: viewer.lastLobbySeq,
+      profileRev: viewer.profileRev,
       districtId: this.districtId,
       raidSeed: 0,
       raidTimeSec: 0,
       surgeStartsSec: 360,
       surgeActive: false,
+      weather: 'clear',
+      airdropEtaSec: 0,
       beaconCooldownSec: 0,
       revealLootHints: false,
       extraExtractUnlocked: false,
       players: [],
       enemies: [],
-      flares: [],
+      hazards: [],
       containers: [],
       openContainer: null,
+      lockpickPrompt: null,
       tileDiffs: [],
       lobby: {
         districtId: this.districtId,
         pin: this.pin,
         hostToken: this.opts.hostToken,
-        baseState: this.save.baseState,
+        baseRev: this.baseRev,
+        baseState: sendBase ? this.save.baseState : null,
         players: this.slots.map((s, idx) => {
           const sp = this.save.profiles[s.token];
           const gearCount = sp
             ? sp.backpack.filter(Boolean).length + (sp.equipment.primary ? 1 : 0) + (sp.equipment.armor ? 1 : 0)
             : 0;
           const pos = this.baseHub.ensurePlayer(s.id, idx);
+          const heldEntry = sp
+            ? pos.activeSlot === 0
+              ? sp.equipment.primary
+              : pos.activeSlot === 1
+                ? sp.equipment.secondary
+                : sp.equipment.melee
+            : null;
           return {
             id: s.id,
             token: s.token,
@@ -784,14 +865,17 @@ export class LanHostServer {
             y: Math.round(pos.y * 10) / 10,
             aimAngle: Math.round(pos.aimAngle * 100) / 100,
             moving: pos.moving,
-            primaryId: sp?.equipment.primary?.itemId ?? null,
-            meleeId: sp?.equipment.melee?.itemId ?? null,
+            heldWeaponId: heldEntry?.itemId ?? null,
+            wFlags: heldEntry && !ITEMS[heldEntry.itemId]?.melee ? computeWeaponVisualFlags(heldEntry, false, false) : 0,
+            armorId: sp?.equipment.armor?.itemId ?? null,
+            helmetId: sp?.equipment.helmet?.itemId ?? null,
+            backpackGearId: sp?.equipment.backpackGear?.itemId ?? null,
             nearInteract: pos.nearInteract,
           };
         }),
         claimableProfiles,
       },
-      myProfile: cloneProfile(prof),
+      myProfile: sendProfile ? cloneProfile(prof) : null,
       lastRaidSummary: viewer.lastSummary,
     };
   }
@@ -880,7 +964,10 @@ export class LanDiscoveryClient {
           port: info.port,
           address: rinfo.address,
           hostName: String(info.hostName || 'Хост').slice(0, 20),
-          districtId: info.districtId === 'depot_01' ? 'depot_01' : 'suburb_01',
+          districtId:
+            typeof info.districtId === 'string' && info.districtId in DISTRICTS
+              ? (info.districtId as DistrictId)
+              : 'suburb_01',
           players: Number(info.players || 1),
           maxPlayers: 4,
           phase: info.phase ?? 'LOBBY_BASE',

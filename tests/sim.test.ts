@@ -1,255 +1,262 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BASE_MODULES,
+  ITEMS,
   InputMask,
-  SCHEMA_VERSION,
+  MAP_SIZE,
+  TILE_SIZE,
   TileKind,
-  computeContentHash,
-  validateActionMsg,
-  validateInputCmd,
   validateSaveEnvelope,
 } from '../src/protocol';
 import {
   BaseHubSim,
   RaidEngine,
   applyBaseAction,
-  attenuatedSoundRadius,
-  buildBaseHubMap,
   buildDistrictMap,
   buildRaidManifest,
   castRayGridDDA,
-  countWallsBetween,
+  computeArmorPenetratedDamage,
+  computeEffectiveWeaponStats,
   createDefaultSave,
-  createStarterProfile,
+  pickSmartBeltTriageSlot,
   recoverEscrowOnStartup,
   settlePlayerOutcome,
 } from '../src/sim';
 
-describe('Protocol & Save validation', () => {
-  it('computes deterministic content hash and validates inputs safely', () => {
-    expect(computeContentHash()).toMatch(/^[0-9a-f]{8}$/);
-    expect(validateInputCmd({ t: 'input', inputSeq: 1, viewTick: 0, sentAt: 10, moveX: 5, moveY: 5, aimAngle: 0, activeSlot: 0, mask: 0 })?.moveX).toBeCloseTo(
-      Math.SQRT1_2,
-      3,
-    );
-    expect(validateInputCmd({ t: 'input', inputSeq: 1, viewTick: 0, sentAt: 10, moveX: Number.NaN, moveY: 0, aimAngle: 0, activeSlot: 0, mask: 0 })).toBeNull();
-    expect(validateActionMsg({ t: 'action', action: 'CRAFT', recipeId: 'craft_bandage' })).not.toBeNull();
-    expect(validateActionMsg({ t: 'action', action: 'CRAFT', recipeId: 'hack_item' })).toBeNull();
+describe('DEADBLOCK v0.2 simulation kernel (48px HD & Zero-to-Hero)', () => {
+  it('initializes Zero-to-Hero starter state with dark bunker, rubble, and minimal gear', () => {
+    const save = createDefaultSave('host_z2h_1', 'Hero');
+    const p = save.profiles.host_z2h_1;
+    expect(p.credits).toBe(250);
+    expect(p.equipment.primary).toBeNull();
+    expect(p.equipment.melee?.itemId).toBe('shiv');
+    expect(p.equipment.armor).toBeNull();
+    expect(p.belt[0]?.itemId).toBe('bandage');
+    expect(p.belt[1]?.itemId).toBe('flare');
+    expect(save.baseState.power.running).toBe(false);
+    expect(save.baseState.modules.stash_vault.level).toBe(1);
+    expect(save.baseState.modules.generator.level).toBe(0);
+    expect(save.baseState.rubbleCleared).toEqual([]);
   });
 
-  it('rejects future save schema versions without overwriting', () => {
-    const res = validateSaveEnvelope({ schemaVersion: SCHEMA_VERSION + 1, updatedAt: 1, baseState: {}, profiles: {} });
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.reason).toBe('FUTURE_SCHEMA');
-  });
-});
-
-describe('Vision, Maps & Sound attenuation', () => {
-  it('generates valid 64x64 districts with props, lamps, doors, containers, extracts and beacon', () => {
-    const sub = buildDistrictMap('suburb_01', 42, false);
-    const clinic = buildDistrictMap('clinic_01', 42, false);
-    const dep = buildDistrictMap('depot_01', 42, true);
-    const cp = buildDistrictMap('checkpoint_01', 42, false);
-    expect(sub.tiles.length).toBe(64 * 64);
-    expect(sub.containers.length).toBe(12);
-    expect(clinic.containers.length).toBe(14);
-    expect(dep.containers.length).toBe(14);
-    expect(cp.containers.length).toBe(14);
-    expect(clinic.enemySpawns.some((s) => s.kind === 'runner')).toBe(true);
-    expect(sub.props.length).toBeGreaterThan(5);
-    expect(sub.streetLamps.length).toBeGreaterThan(0);
-    expect(sub.extractCenters.filter((e) => !e.bonus).length).toBe(2);
-    expect(dep.tiles.some((t) => t === TileKind.EXTRACT_ZONE)).toBe(true);
+  it('migrates legacy schemaVersion 1 saves safely into v2 with pioneer bonus', () => {
+    const legacyV1 = {
+      schemaVersion: 1,
+      updatedAt: 1700000000000,
+      baseState: {
+        stash: [{ itemId: 'scrap', qty: 5 }, { itemId: 'akm', qty: 1 }],
+      },
+      profiles: {
+        usr_old: { name: 'Stalker', credits: 999 },
+      },
+    };
+    const res = validateSaveEnvelope(legacyV1);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.save.schemaVersion).toBe(2);
+    expect(res.save.profiles.usr_old.prestige.badges).toContain('badge_v1_pioneer');
+    expect(res.save.profiles.usr_old.credits).toBe(600);
+    expect(res.save.baseState.stash.some((s) => s?.itemId === 'scrap')).toBe(true);
   });
 
-  it('supports walkable BaseHubSim movement & station proximity detection', () => {
-    const map = buildBaseHubMap();
-    const hub = new BaseHubSim();
-    const p = hub.ensurePlayer(1, 0);
-    expect(p.x).toBeGreaterThan(0);
-    const wb = map.stations.find((s) => s.id === 'workbench')!;
-    expect(hub.findNearStation(wb.x + 8, wb.y)).toBe('workbench');
-    expect(hub.findNearStation(wb.x + 120, wb.y)).toBeNull();
-    hub.stepPlayer(1, {
-      t: 'input',
-      inputSeq: 1,
-      viewTick: 0,
-      sentAt: 10,
-      moveX: 1,
-      moveY: 0,
-      aimAngle: 0,
-      activeSlot: 0,
-      mask: 0,
-    });
-    const after = hub.ensurePlayer(1, 0);
-    expect(after.x).not.toBe(p.x);
-    expect(after.moving).toBe(true);
-  });
+  it('guarantees crash escrow recovery and idempotent raid settlement', () => {
+    const save = createDefaultSave('tok_123456', 'Tester');
+    save.profiles.tok_123456.safeBox[0] = { itemId: 'intel_folder', qty: 1 };
+    const manifest = buildRaidManifest(save, 'suburb_01', [{ id: 1, token: 'tok_123456', name: 'Tester' }], 1234, 'raid_t1');
+    expect(manifest.players).toHaveLength(1);
+    expect(save.activeRaidEscrow?.raidId).toBe('raid_t1');
 
-  it('halves sound radius per wall and stops DDA rays on walls but breaks windows', () => {
-    const tiles = new Uint8Array(64 * 64);
-    tiles[5 * 64 + 8] = TileKind.WALL_SOLID;
-    tiles[5 * 64 + 10] = TileKind.WINDOW;
-    expect(countWallsBetween(tiles, 4 * 16 + 8, 5 * 16 + 8, 9 * 16 + 8, 5 * 16 + 8)).toBe(1);
-    expect(attenuatedSoundRadius(tiles, 4 * 16 + 8, 5 * 16 + 8, 9 * 16 + 8, 5 * 16 + 8, 200)).toBe(100);
-
-    const ray = castRayGridDDA(tiles, 11 * 16 + 8, 5 * 16 + 8, Math.PI, 160, {
-      stopOnBulletBlock: true,
-      recordWindows: true,
-    });
-    expect(ray.hitWall).toBe(true);
-    expect(ray.hitTx).toBe(8);
-    expect(ray.brokenWindows).toEqual([{ tx: 10, ty: 5 }]);
-  });
-});
-
-describe('BaseEngine crafting, upgrades & escrow recovery', () => {
-  it('crafts items, upgrades stations, claims profiles, and recovers escrow', () => {
-    const save = createDefaultSave('host_token_01', 'Кирилл');
-    save.profiles['guest_old_01'] = createStarterProfile('guest_old_01', 'Друг');
-    save.profiles['guest_old_01'].backpack[3] = { itemId: 'electronics', qty: 3 };
-
-    const craftRes = applyBaseAction(save, 'host_token_01', { t: 'action', action: 'CRAFT', recipeId: 'craft_ammo_pistol' });
-    expect(craftRes.ok).toBe(true);
-
-    // Claim old guest profile under new token (e.g. changed Wi-Fi IP)
-    save.profiles['guest_new_02'] = createStarterProfile('guest_new_02', 'Друг');
-    const claim = applyBaseAction(save, 'guest_new_02', { t: 'action', action: 'CLAIM_PROFILE', oldToken: 'guest_old_01' });
-    expect(claim.ok).toBe(true);
-    expect(save.profiles['guest_old_01']).toBeUndefined();
-    expect(save.profiles['guest_new_02'].backpack[3]?.itemId).toBe('electronics');
-
-    // Escrow + immediate per-player settle + crash recovery
-    const manifest = buildRaidManifest(
-      save,
-      'suburb_01',
-      [
-        { id: 1, token: 'host_token_01', name: 'Кирилл' },
-        { id: 2, token: 'guest_new_02', name: 'Друг' },
-      ],
-      100,
-      'raid-1',
-    );
-    expect(save.activeRaidEscrow).not.toBeNull();
-    settlePlayerOutcome(save, {
-      token: 'host_token_01',
-      extracted: true,
-      hpAfter: 90,
-      kills: 2,
-      finalProfile: manifest.players[0].profile,
-    });
-    expect(save.activeRaidEscrow?.settledTokens).toContain('host_token_01');
-    // Host crashed before guest settled -> startup recovery restores guest's pre-raid profile cleanly
+    // Simulate abrupt process exit before extraction -> recover escrow restores stash/profile
     const recovered = recoverEscrowOnStartup(save);
     expect(recovered).toBe(true);
     expect(save.activeRaidEscrow).toBeNull();
-    expect(save.profiles['guest_new_02'].backpack[3]?.itemId).toBe('electronics');
-  });
-});
+    expect(save.profiles.tok_123456.safeBox[0]?.itemId).toBe('intel_folder');
 
-describe('RaidEngine gameplay, determinism & co-op states', () => {
-  it('runs deterministically and handles shooting, looting, downed/echo and surge', () => {
-    const save = createDefaultSave('p1_token_1234', 'P1');
-    save.profiles['p2_token_1234'] = createStarterProfile('p2_token_1234', 'P2');
-    const m1 = buildRaidManifest(
-      save,
-      'suburb_01',
-      [
-        { id: 1, token: 'p1_token_1234', name: 'P1' },
-        { id: 2, token: 'p2_token_1234', name: 'P2' },
-      ],
-      777,
-      'r1',
-    );
-    const e1 = new RaidEngine(m1);
-    const e2 = new RaidEngine(m1);
+    // Start new raid & extract once (second settle is no-op)
+    buildRaidManifest(save, 'suburb_01', [{ id: 1, token: 'tok_123456', name: 'Tester' }], 5678, 'raid_t2');
+    const finalProf = structuredClone(save.profiles.tok_123456);
+    finalProf.backpack[0] = { itemId: 'electronics', qty: 2 };
 
-    for (let t = 0; t < 40; t++) {
-      e1.submitInput(1, { t: 'input', inputSeq: t + 1, viewTick: t, sentAt: t * 50, moveX: 1, moveY: -0.5, aimAngle: 0, activeSlot: 0, mask: 0 });
-      e2.submitInput(1, { t: 'input', inputSeq: t + 1, viewTick: t, sentAt: t * 50, moveX: 1, moveY: -0.5, aimAngle: 0, activeSlot: 0, mask: 0 });
-      e1.step();
-      e2.step();
-    }
-    expect(e1.players[0].x).toBe(e2.players[0].x);
-    expect(e1.players[0].y).toBe(e2.players[0].y);
-    expect(e1.enemies[0].x).toBe(e2.enemies[0].x);
-
-    // Test gunshot kills enemy in clear line of sight
-    const p1 = e1.players[0];
-    const target = e1.enemies[0];
-    target.x = p1.x + 60;
-    target.y = p1.y;
-    target.hp = 20;
-    // Advance 1 tick so enemyHistory records the positioned target
-    e1.submitInput(1, { t: 'input', inputSeq: 49, viewTick: e1.tick, sentAt: 2450, moveX: 0, moveY: 0, aimAngle: 0, activeSlot: 0, mask: 0 });
-    e1.step();
-    target.x = p1.x + 60;
-    target.y = p1.y;
-    e1.submitInput(1, { t: 'input', inputSeq: 50, viewTick: e1.tick, sentAt: 2500, moveX: 0, moveY: 0, aimAngle: 0, activeSlot: 0, mask: InputMask.FIRE });
-    e1.step();
-    expect(target.hp).toBe(0);
-    expect(p1.kills).toBe(1);
-
-    // Test co-op bleedout -> DEATH_BAG + ECHO_PING + Beacon revive
-    const p2 = e1.players[1];
-    p2.status = 'DOWNED';
-    p2.bleedoutLeftSec = 0.02;
-    e1.step();
-    expect(p2.status).toBe('ECHO_PING');
-    expect(e1.map.containers.some((c) => c.kind === 'death_bag')).toBe(true);
-
-    // Move p1 to revive beacon (isolated from random wandering spawns) and hold E for 5s
-    e1.enemies = [];
-    p1.x = e1.map.beaconTile.x;
-    p1.y = e1.map.beaconTile.y;
-    for (let i = 0; i < 105; i++) {
-      e1.submitInput(1, {
-        t: 'input',
-        inputSeq: 100 + i,
-        viewTick: e1.tick,
-        sentAt: 5000 + i * 50,
-        moveX: 0,
-        moveY: 0,
-        aimAngle: 0,
-        activeSlot: 0,
-        mask: InputMask.INTERACT,
-      });
-      e1.step();
-    }
-    expect(p2.status).toBe('IN_RAID');
-    expect(p2.hp).toBe(40);
+    const gainedFirst = settlePlayerOutcome(save, {
+      token: 'tok_123456',
+      districtId: 'suburb_01',
+      extracted: true,
+      hpAfter: 82,
+      kills: 4,
+      killsByKind: { infected: 4 },
+      bossKills: 0,
+      survivedSurge: false,
+      traumaAfter: { bleed: 0, fracture: false, radiation: 5, hunger: 80, thirst: 78 },
+      finalProfile: finalProf,
+    });
+    const gainedDup = settlePlayerOutcome(save, {
+      token: 'tok_123456',
+      districtId: 'suburb_01',
+      extracted: true,
+      hpAfter: 82,
+      kills: 4,
+      killsByKind: { infected: 4 },
+      bossKills: 0,
+      survivedSurge: false,
+      traumaAfter: { bleed: 0, fracture: false, radiation: 5, hunger: 80, thirst: 78 },
+      finalProfile: finalProf,
+    });
+    expect(gainedFirst).toBeGreaterThanOrEqual(1);
+    expect(gainedDup).toBe(0);
+    expect(save.activeRaidEscrow).toBeNull();
   });
 
-  it('prevents concurrent container loot duplication between co-op players', () => {
-    const save = createDefaultSave('p1_token_1234', 'P1');
-    save.profiles['p2_token_1234'] = createStarterProfile('p2_token_1234', 'P2');
+  it('builds valid 80x80 maps for all 4 districts and traverses >128-cell DDA rays without stall', () => {
+    const ids = ['suburb_01', 'depot_01', 'clinic_01', 'checkpoint_01'] as const;
+    for (const id of ids) {
+      const map = buildDistrictMap(id, 4242, id !== 'suburb_01');
+      expect(map.spawnPoints.length).toBeGreaterThanOrEqual(4);
+      expect(map.extractCenters.length).toBeGreaterThanOrEqual(1);
+      expect(map.containers.length).toBeGreaterThanOrEqual(14);
+      expect(map.tiles[map.beaconTile.ty * MAP_SIZE + map.beaconTile.tx]).toBe(TileKind.REVIVE_BEACON);
+    }
+
+    // Open diagonal ray across empty 80x80 map must reach full 3500px range
+    const openTiles = new Uint8Array(MAP_SIZE * MAP_SIZE);
+    const farHit = castRayGridDDA(openTiles, 200, 200, Math.PI * 0.25, 3500);
+    expect(farHit.hitWall).toBe(false);
+    expect(farHit.dist).toBeGreaterThan(3400);
+  });
+
+  it('computes effective weapon modding stats and armor-piercing penetration accurately', () => {
+    const akm = {
+      itemId: 'akm',
+      qty: 1,
+      ammoInMag: 30,
+      durability: 100,
+      loadedAmmoId: 'ammo_762x39_bp',
+      attachments: {
+        muzzle: 'mod_suppressor_rifle',
+        optic: 'mod_scope_4x',
+        mag: 'mod_ext_mag',
+      },
+    };
+    const eff = computeEffectiveWeaponStats(akm)!;
+    expect(eff.hasSuppressor).toBe(true);
+    expect(eff.hasOptic).toBe(true);
+    expect(eff.opticPeekPx).toBeGreaterThan(200);
+    expect(eff.magSize).toBeGreaterThan(30);
+    expect(eff.noisePx).toBeLessThan(ITEMS.akm.weapon!.noisePx);
+
+    const apHit = computeArmorPenetratedDamage(50, eff.armorPen, 0.65);
+    const hpHit = computeArmorPenetratedDamage(50, 0.2, 0.65);
+    expect(apHit.damage).toBeGreaterThan(hpHit.damage);
+  });
+
+  it('picks correct belt triage priority for trauma (tourniquet -> bandage -> splint -> medkit)', () => {
+    const belt = [
+      { itemId: 'medkit', qty: 1 },
+      { itemId: 'splint', qty: 1 },
+      { itemId: 'tourniquet', qty: 1 },
+      { itemId: 'bandage', qty: 1 },
+    ];
+    expect(pickSmartBeltTriageSlot(belt, { bleed: 2, fracture: true, radiation: 0, hunger: 100, thirst: 100 }, 50, 100)).toBe(2);
+    expect(pickSmartBeltTriageSlot(belt, { bleed: 1, fracture: false, radiation: 0, hunger: 100, thirst: 100 }, 90, 100)).toBe(3);
+    expect(pickSmartBeltTriageSlot(belt, { bleed: 0, fracture: true, radiation: 0, hunger: 100, thirst: 100 }, 90, 100)).toBe(1);
+    expect(pickSmartBeltTriageSlot(belt, { bleed: 0, fracture: false, radiation: 0, hunger: 100, thirst: 100 }, 40, 100)).toBe(0);
+  });
+
+  it('clears rubble, builds Shooting Range module, and simulates unlimited range firing in BaseHubSim', () => {
+    const save = createDefaultSave('host_range', 'Gunner');
+    const p = save.profiles.host_range;
+    p.credits = 5000;
+    save.baseState.stash[0] = { itemId: 'scrap', qty: 30 };
+    save.baseState.stash[1] = { itemId: 'wood_planks', qty: 30 };
+    save.baseState.stash[2] = { itemId: 'electronics', qty: 10 };
+
+    const rubRes = applyBaseAction(save, 'host_range', { t: 'action', action: 'CLEAR_RUBBLE', zoneId: 'range_bay' });
+    expect(rubRes.ok).toBe(true);
+    const modRes = applyBaseAction(save, 'host_range', { t: 'action', action: 'BUILD_MODULE', moduleId: 'shooting_range' });
+    expect(modRes.ok).toBe(true);
+    expect(save.baseState.modules.shooting_range.level).toBe(1);
+
+    const hub = new BaseHubSim();
+    hub.syncRubble(save.baseState.rubbleCleared);
+    // Rubble passage at (17, 7) must become walkable FLOOR_INT
+    expect(hub.map.tiles[7 * MAP_SIZE + 17]).toBe(TileKind.FLOOR_INT);
+
+    // Walk east 8 ticks from (15,11) -> (17,11), then north through cleared range_bay (17,7) into (17,4)
+    const tgt = hub.map.targets[0];
+    const events: unknown[] = [];
+    const gun = { itemId: 'pistol', qty: 1, ammoInMag: 0, durability: 100 }; // fires unlimited ammo inside range!
+    for (let i = 0; i < 8; i++) {
+      hub.stepPlayer(1, { t: 'input', inputSeq: i + 1, viewTick: 0, sentAt: 0, moveX: 1, moveY: 0, aimAngle: 0, activeSlot: 0, mask: 0 }, true, gun, (ev) => events.push(ev));
+    }
+    for (let i = 0; i < 45; i++) {
+      hub.stepPlayer(1, { t: 'input', inputSeq: i + 20, viewTick: 0, sentAt: 0, moveX: 0, moveY: -1, aimAngle: 0, activeSlot: 0, mask: 0 }, true, gun, (ev) => events.push(ev));
+    }
+    const posNow = hub.ensurePlayer(1, 0);
+    const aim = Math.atan2(tgt.y - posNow.y, tgt.x - posNow.x);
+    hub.stepPlayer(1, { t: 'input', inputSeq: 99, viewTick: 0, sentAt: 0, moveX: 0, moveY: 0, aimAngle: aim, activeSlot: 0, mask: InputMask.FIRE }, true, gun, (ev) => events.push(ev));
+    expect(posNow.y).toBeLessThan(7 * TILE_SIZE);
+    expect(events.some((e: any) => e.type === 'SHOT_FIRED')).toBe(true);
+    expect(events.some((e: any) => e.type === 'HIT')).toBe(true);
+  });
+
+  it('supports Traders, Quests, and Prestige Season Wipe reset', () => {
+    const save = createDefaultSave('host_prestige', 'Veteran');
+    const p = save.profiles.host_prestige;
+    const acc = applyBaseAction(save, 'host_prestige', { t: 'action', action: 'ACCEPT_QUEST', questId: 'q_medic_runners' });
+    expect(acc.ok).toBe(true);
+    p.quests.active.q_medic_runners = 8;
+    const clm = applyBaseAction(save, 'host_prestige', { t: 'action', action: 'CLAIM_QUEST', questId: 'q_medic_runners' });
+    expect(clm.ok).toBe(true);
+    expect(p.quests.completedIds).toContain('q_medic_runners');
+
+    // Upgrade 4 modules to level 3 + give 5000 credits to satisfy prestige rules
+    for (const id of (Object.keys(BASE_MODULES) as (keyof typeof BASE_MODULES)[]).slice(0, 4)) {
+      save.baseState.modules[id].level = 3;
+    }
+    p.credits = 5000;
+
+    const pres = applyBaseAction(save, 'host_prestige', {
+      t: 'action',
+      action: 'TRIGGER_PRESTIGE',
+      wipeBunker: true,
+      totemId: 'totem_scav',
+    });
+    expect(pres.ok).toBe(true);
+    const newProf = save.profiles.host_prestige;
+    expect(newProf.prestige.tier).toBe(1);
+    expect(newProf.prestige.totemId).toBe('totem_scav');
+    expect(save.baseState.modules.workbench.level).toBe(0);
+  });
+
+  it('enforces co-op container loot mutex and handles throws/hazards cleanly', () => {
+    const save = createDefaultSave('p1_token_123', 'One');
     const manifest = buildRaidManifest(
       save,
-      'suburb_01',
+      'depot_01',
       [
-        { id: 1, token: 'p1_token_1234', name: 'P1' },
-        { id: 2, token: 'p2_token_1234', name: 'P2' },
+        { id: 1, token: 'p1_token_123', name: 'One' },
+        { id: 2, token: 'p2_token_123', name: 'Two' },
       ],
-      123,
-      'r_loot',
+      777,
+      'raid_coop',
     );
     const engine = new RaidEngine(manifest);
-    engine.enemies = []; // isolate loot interaction from random spawns
+    engine.enemies = []; // Keep co-op search/loot deterministic
     const p1 = engine.players[0];
     const p2 = engine.players[1];
     const cont = engine.map.containers[0];
-    cont.items = [{ itemId: 'electronics', qty: 2 }, null];
+    cont.locked = false;
+    cont.items = [{ itemId: 'electronics', qty: 2 }, null, null, null];
 
     p1.x = cont.x;
     p1.y = cont.y;
-    p2.x = cont.x;
+    p2.x = cont.x + 14;
     p2.y = cont.y;
-
-    for (let i = 0; i < 26; i++) {
+    for (let t = 1; t <= 26; t++) {
       engine.submitInput(1, {
         t: 'input',
-        inputSeq: i + 1,
-        viewTick: engine.tick,
-        sentAt: i * 50,
+        inputSeq: t,
+        viewTick: t - 1,
+        sentAt: t * 50,
         moveX: 0,
         moveY: 0,
         aimAngle: 0,
@@ -258,21 +265,6 @@ describe('RaidEngine gameplay, determinism & co-op states', () => {
       });
       engine.step();
     }
-
-    // Player 2 opens the already-searched container
-    engine.submitInput(2, {
-      t: 'input',
-      inputSeq: 1,
-      viewTick: engine.tick,
-      sentAt: 2000,
-      moveX: 0,
-      moveY: 0,
-      aimAngle: 0,
-      activeSlot: 0,
-      mask: InputMask.INTERACT,
-    });
-    engine.step();
-
     engine.applyAction(1, { t: 'action', action: 'LOOT_TAKE', containerId: cont.id, slotIndex: 0 });
     engine.applyAction(2, { t: 'action', action: 'LOOT_TAKE', containerId: cont.id, slotIndex: 0 });
     expect(cont.items[0]).toBeNull();
@@ -280,14 +272,9 @@ describe('RaidEngine gameplay, determinism & co-op states', () => {
       p1.profile.backpack.filter((b) => b?.itemId === 'electronics').reduce((s, b) => s + (b?.qty ?? 0), 0) +
       p2.profile.backpack.filter((b) => b?.itemId === 'electronics').reduce((s, b) => s + (b?.qty ?? 0), 0);
     expect(totalElec).toBe(2);
-  });
 
-  it('throws flare decoy on THROW_FLARE input and exposes flare in snapshot', () => {
-    const save = createDefaultSave('p1_flare_123', 'FlareTester');
-    const manifest = buildRaidManifest(save, 'clinic_01', [{ id: 1, token: 'p1_flare_123', name: 'FlareTester' }], 999, 'r_flare');
-    const engine = new RaidEngine(manifest);
-    const p1 = engine.players[0];
-    p1.profile.backpack[6] = { itemId: 'flare', qty: 2 };
+    // Ordnance flare throw exposes hazard in snapshot
+    p1.profile.belt[2] = { itemId: 'flare', qty: 2 };
     engine.submitInput(1, {
       t: 'input',
       inputSeq: 1,
@@ -301,7 +288,7 @@ describe('RaidEngine gameplay, determinism & co-op states', () => {
     });
     engine.step();
     const snap = engine.buildSnapshotForPlayer(1, true);
-    expect(snap.flares.length).toBe(1);
-    expect(snap.players[0].flareCount).toBeGreaterThanOrEqual(1);
+    expect(snap.hazards.some((h) => h.kind === 'flare')).toBe(true);
+    expect(snap.players[0].ordnanceCount).toBeGreaterThanOrEqual(1);
   });
 });

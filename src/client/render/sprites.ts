@@ -1,364 +1,513 @@
-import type { EnemyKind } from '../../protocol';
+import { ITEMS, WeaponVisualFlag, type EnemySnapshot } from '../../protocol';
+import { PALETTE } from './palette';
 
-export interface SurvivorDrawParams {
+export interface DrawSurvivorOpts {
   x: number;
   y: number;
   aimAngle: number;
   moving: boolean;
   sneaking: boolean;
+  sprinting: boolean;
   downed: boolean;
-  dead: boolean;
-  armorId: string | null;
-  heldWeaponId: string | null;
-  reloading: boolean;
-  recoil: number; // 0..1
-  meleeSwingTimer: number; // >0 if mid-swing
-  playerIndex: number; // 0..3
+  timeSec: number;
   name: string;
   isMe: boolean;
   hp: number;
   maxHp: number;
-  animTimeSec: number;
-  showOverheadName: boolean;
+  heldWeaponId: string | null;
+  wFlags: number;
+  armorId: string | null;
+  helmetId: string | null;
+  maskId: string | null;
+  backpackGearId: string | null;
+  laserEnd?: { x: number; y: number } | null;
 }
 
-const SQUAD_ACCENTS = [
-  { coat: '#4f6845', coatHi: '#6b8c5e', band: '#d6a442' }, // Player 1 Olive + Gold scarf
-  { coat: '#3f5a75', coatHi: '#5a7ea3', band: '#6bc4d9' }, // Player 2 Cobalt + Cyan scarf
-  { coat: '#6e523a', coatHi: '#947052', band: '#e07a3b' }, // Player 3 Russet + Orange scarf
-  { coat: '#594866', coatHi: '#7a638c', band: '#cf74b6' }, // Player 4 Charcoal-Plum + Rose scarf
-];
+const ARMOR_COLORS: Record<string, string> = {
+  jacket: '#424d57',
+  vest: '#485941',
+  plate_carrier: '#7a6c50',
+  exo_rig: '#363f47',
+};
 
-function drawPixelRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, fill: string): void {
-  ctx.fillStyle = fill;
-  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
-}
+const PACK_COLORS: Record<string, { fill: string; w: number; h: number }> = {
+  pack_scav: { fill: '#755d42', w: 10, h: 16 },
+  pack_raid: { fill: '#45543d', w: 12, h: 20 },
+  pack_heavy: { fill: '#574c38', w: 15, h: 24 },
+};
 
-export function drawHeldWeapon(
+function drawHeldWeapon(
   ctx: CanvasRenderingContext2D,
-  sx: number,
-  sy: number,
-  angle: number,
   weaponId: string | null,
-  recoil: number,
-  swingTimer: number,
+  wFlags: number,
+  isMelee: boolean,
 ): void {
   if (!weaponId) return;
-  ctx.save();
-  let drawAngle = angle;
-  if (swingTimer > 0 && (weaponId === 'knife' || weaponId === 'crowbar')) {
-    drawAngle += Math.sin(swingTimer * 18) * 1.15;
+
+  if (isMelee) {
+    ctx.save();
+    ctx.translate(14, 7);
+    if (weaponId === 'fire_axe') {
+      ctx.fillStyle = '#8f5e36';
+      ctx.fillRect(-4, -1.5, 22, 3);
+      ctx.fillStyle = '#b53328';
+      ctx.fillRect(12, -6, 6, 9);
+    } else if (weaponId === 'crowbar') {
+      ctx.fillStyle = '#a8322a';
+      ctx.fillRect(-3, -1.5, 19, 3);
+      ctx.fillStyle = '#c2ccd4';
+      ctx.fillRect(14, -3, 4, 5);
+    } else {
+      ctx.fillStyle = '#5c4430';
+      ctx.fillRect(-3, -1.5, 7, 3);
+      ctx.fillStyle = '#c4cfd9';
+      ctx.fillRect(4, -1, 12, 2);
+    }
+    ctx.restore();
+    return;
   }
-  ctx.translate(Math.round(sx), Math.round(sy));
-  ctx.rotate(drawAngle);
-  const kick = Math.round(recoil * 3);
 
-  // Hand holding grip
-  ctx.fillStyle = '#cfa078';
-  ctx.fillRect(3 - kick, -1, 3, 2);
+  // Long rifles vs compact pistols/SMGs
+  const isLong =
+    weaponId === 'svd' ||
+    weaponId === 'mosin' ||
+    weaponId === 'sks' ||
+    weaponId === 'akm' ||
+    weaponId === 'm4a1' ||
+    weaponId === 'shotgun' ||
+    weaponId === 'saiga12' ||
+    weaponId === 'as_val' ||
+    weaponId === 'ppsh41';
+  const isPistol =
+    weaponId === 'zip_gun' ||
+    weaponId === 'pistol' ||
+    weaponId === 'silenced_pistol' ||
+    weaponId === 'tt33' ||
+    weaponId === 'sawed_off';
 
-  if (weaponId === 'aksu') {
-    // Wood stock stub
-    drawPixelRect(ctx, 1 - kick, -2, 3, 3, '#6e3f20');
-    // Stamped receiver
-    drawPixelRect(ctx, 3 - kick, -2, 8, 3, '#222830');
-    drawPixelRect(ctx, 4 - kick, -2, 6, 1, '#586473');
-    // Orange curved bakelite mag sticking out bottom-side
-    drawPixelRect(ctx, 6 - kick, 1, 3, 3, '#c86826');
-    // Wooden handguard & steel barrel + booster
-    drawPixelRect(ctx, 9 - kick, -2, 4, 2, '#91552e');
-    drawPixelRect(ctx, 13 - kick, -1, 3, 1, '#1a2026');
-    drawPixelRect(ctx, 15 - kick, -2, 2, 2, '#3d4754');
-  } else if (weaponId === 'shotgun') {
-    // Long walnut stock
-    drawPixelRect(ctx, 1 - kick, -2, 4, 3, '#7d4b2b');
-    // Action + pump
-    drawPixelRect(ctx, 4 - kick, -2, 7, 3, '#2d353e');
-    drawPixelRect(ctx, 10 - kick, -1, 4, 2, '#915936');
-    // Long heavy barrel
-    drawPixelRect(ctx, 10 - kick, -2, 7, 1, '#667585');
-  } else if (weaponId === 'pp_kedr') {
-    drawPixelRect(ctx, 2 - kick, -2, 7, 3, '#2a313a');
-    drawPixelRect(ctx, 3 - kick, -2, 5, 1, '#637180');
-    // Stick mag
-    drawPixelRect(ctx, 5 - kick, 1, 2, 3, '#1e232a');
-    // Short stub barrel
-    drawPixelRect(ctx, 9 - kick, -1, 3, 1, '#4c5763');
-  } else if (weaponId === 'silenced_pistol') {
-    drawPixelRect(ctx, 3 - kick, -1, 5, 2, '#45505e');
-    // Long matte suppressor
-    drawPixelRect(ctx, 8 - kick, -2, 6, 3, '#1f252b');
-    drawPixelRect(ctx, 9 - kick, -2, 4, 1, '#3d4854');
-  } else if (weaponId === 'pistol') {
-    drawPixelRect(ctx, 3 - kick, -1, 6, 2, '#5a6675');
-    drawPixelRect(ctx, 4 - kick, -1, 4, 1, '#98a6b5');
-  } else if (weaponId === 'crowbar') {
-    drawPixelRect(ctx, 4, -1, 9, 2, '#b8352c');
-    drawPixelRect(ctx, 5, -1, 7, 1, '#dc5a4e');
-    drawPixelRect(ctx, 12, -2, 2, 3, '#ced8e2');
-  } else if (weaponId === 'knife') {
-    drawPixelRect(ctx, 4, -1, 2, 2, '#5c3c24');
-    drawPixelRect(ctx, 6, -1, 5, 1, '#cbd6e0');
-    drawPixelRect(ctx, 10, -1, 2, 1, '#eef3f7');
+  const barrelLen = isPistol ? 14 : isLong ? 28 : 21;
+  const woodStock = weaponId === 'akm' || weaponId === 'sks' || weaponId === 'ppsh41' || weaponId === 'svd' || weaponId === 'sawed_off';
+
+  ctx.save();
+  ctx.translate(10, 4);
+
+  // Rifle wood stock or buttstock
+  if (!isPistol) {
+    ctx.fillStyle = woodStock ? '#7c4c2b' : '#2a3036';
+    ctx.fillRect(-9, -2.5, 9, 5);
+  }
+
+  // Receiver
+  ctx.fillStyle = '#333a42';
+  ctx.fillRect(0, -3, isPistol ? 10 : 15, 6);
+
+  // Barrel & shroud
+  ctx.fillStyle = weaponId === 'as_val' || weaponId === 'silenced_pistol' ? '#23282e' : '#535e69';
+  ctx.fillRect(isPistol ? 7 : 12, -2, barrelLen - (isPistol ? 7 : 10), weaponId === 'as_val' ? 4.5 : 3.5);
+
+  // Forend / wood handguard / AK curve mag
+  if (weaponId === 'akm' || weaponId === 'aksu') {
+    ctx.fillStyle = weaponId === 'aksu' ? '#b85a2a' : '#854e2b';
+    ctx.fillRect(10, -2.5, 7, 5);
+  }
+  if (weaponId === 'ppsh41') {
+    ctx.fillStyle = '#32383e';
+    ctx.beginPath();
+    ctx.arc(8, 5, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Attached Suppressor
+  if (wFlags & WeaponVisualFlag.SUPPRESSED && weaponId !== 'silenced_pistol' && weaponId !== 'as_val') {
+    ctx.fillStyle = '#22272c';
+    ctx.fillRect(barrelLen, -2.5, 11, 5);
+    ctx.fillStyle = '#3e4752';
+    ctx.fillRect(barrelLen + 2, -1.5, 7, 3);
+  }
+
+  // Attached Optic housing
+  if (wFlags & WeaponVisualFlag.OPTIC) {
+    ctx.fillStyle = '#1d2226';
+    ctx.fillRect(3, -4.5, 8, 9);
+    ctx.fillStyle = '#5c91ab';
+    ctx.fillRect(9, -3, 2, 6);
+  }
+
+  // Extended mag sticking sideways slightly
+  if (wFlags & WeaponVisualFlag.EXT_MAG) {
+    ctx.fillStyle = '#99532b';
+    ctx.fillRect(6, 2.5, 5, 6);
+  }
+
+  // Taclight emitter
+  if (wFlags & WeaponVisualFlag.TACLIGHT_ON) {
+    ctx.fillStyle = '#e8cf79';
+    ctx.fillRect(barrelLen - 2, -4.5, 4, 2);
   }
 
   ctx.restore();
 }
 
-export function drawSurvivorSprite(ctx: CanvasRenderingContext2D, p: SurvivorDrawParams): void {
-  const sx = Math.round(p.x);
-  const sy = Math.round(p.y);
-  const palette = SQUAD_ACCENTS[Math.abs(p.playerIndex) % SQUAD_ACCENTS.length];
-  const facingNorth = Math.sin(p.aimAngle) < -0.38;
-  const facingLeft = Math.cos(p.aimAngle) < 0;
+export function drawSurvivor(ctx: CanvasRenderingContext2D, opts: DrawSurvivorOpts): void {
+  const { x, y, aimAngle, moving, sneaking, downed, timeSec } = opts;
 
-  if (p.dead) {
-    // Fallen survivor outline
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fillRect(sx - 7, sy - 2, 14, 5);
-    drawPixelRect(ctx, sx - 6, sy - 2, 11, 4, '#242b30');
-    drawPixelRect(ctx, sx - 5, sy - 1, 7, 3, palette.coat);
-    drawPixelRect(ctx, sx + 2, sy - 1, 3, 3, '#6b655e');
-    return;
-  }
-
-  if (p.downed) {
-    const pulse = Math.sin(p.animTimeSec * 6) > 0;
-    ctx.fillStyle = 'rgba(0,0,0,0.48)';
-    ctx.fillRect(sx - 7, sy - 2, 15, 5);
-    drawPixelRect(ctx, sx - 6, sy - 3, 9, 4, palette.coat);
-    drawPixelRect(ctx, sx + 3, sy - 3, 4, 4, '#d1a47b');
-    ctx.fillStyle = pulse ? '#e5534b' : '#9c2d27';
-    ctx.font = 'bold 6px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('SOS', sx, sy - 6);
-    return;
-  }
-
-  const walkCycle = p.moving ? p.animTimeSec * (p.sneaking ? 6.5 : 10.5) : 0;
-  const stepL = p.moving ? Math.round(Math.sin(walkCycle) * 2) : 0;
-  const stepR = p.moving ? Math.round(-Math.sin(walkCycle) * 2) : 0;
-  const bob = p.moving ? (Math.abs(stepL) > 1 ? -1 : 0) : 0;
-  const crouchOff = p.sneaking ? 2 : 0;
-
-  // Ground contact shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.44)';
-  ctx.fillRect(sx - 6, sy + 5, 12, 4);
-
-  // Legs & heavy boots
-  drawPixelRect(ctx, sx - 4, sy + 2 + crouchOff + Math.max(-1, stepL), 3, 5 - crouchOff / 2, '#1f262e');
-  drawPixelRect(ctx, sx + 1, sy + 2 + crouchOff + Math.max(-1, stepR), 3, 5 - crouchOff / 2, '#1a2027');
-  drawPixelRect(ctx, sx - 4, sy + 6 + stepL * 0.5, 3, 2, '#12161a');
-  drawPixelRect(ctx, sx + 1, sy + 6 + stepR * 0.5, 3, 2, '#12161a');
-
-  const bodyY = sy - 5 + bob + crouchOff;
-
-  // Outline silhouette behind torso & head
-  drawPixelRect(ctx, sx - 6, bodyY - 6, 12, 14, '#0f1317');
-
-  // Backpack peeking slightly if facing away or sideways
-  if (facingNorth) {
-    drawPixelRect(ctx, sx - 4, bodyY - 1, 8, 7, '#4f4635');
-    drawPixelRect(ctx, sx - 3, bodyY, 6, 5, '#695d46');
-  }
-
-  // Torso jacket + tactical armor overlay
-  drawPixelRect(ctx, sx - 5, bodyY, 10, 7, palette.coat);
-  drawPixelRect(ctx, sx - 4, bodyY, 8, 2, palette.coatHi);
-  if (p.armorId === 'vest') {
-    drawPixelRect(ctx, sx - 4, bodyY + 1, 8, 5, '#2b3640');
-    drawPixelRect(ctx, sx - 3, bodyY + 2, 6, 1, '#485969');
-    drawPixelRect(ctx, sx - 3, bodyY + 4, 6, 1, '#485969');
-  } else if (p.armorId === 'jacket') {
-    drawPixelRect(ctx, sx - 4, bodyY + 1, 8, 5, '#597546');
-    drawPixelRect(ctx, sx, bodyY + 1, 1, 5, '#3b4f2f');
-  }
-
-  // Squad collar/scarf accent
-  drawPixelRect(ctx, sx - 4, bodyY - 1, 8, 2, palette.band);
-
-  // Head + hood/cap + directional face/eyes
-  const headY = bodyY - 5;
-  drawPixelRect(ctx, sx - 4, headY, 8, 6, '#383f47'); // dark cap/hood
-  drawPixelRect(ctx, sx - 3, headY, 6, 2, palette.coatHi); // hood top highlight
-
-  if (!facingNorth) {
-    // Skin face
-    drawPixelRect(ctx, sx - 3, headY + 2, 6, 4, '#d8aa80');
-    drawPixelRect(ctx, sx - 3, headY + 5, 6, 1, '#b5845d');
-    const eyeShift = facingLeft ? -1 : 1;
-    drawPixelRect(ctx, sx - 2 + eyeShift, headY + 3, 1, 1, '#14181f');
-    drawPixelRect(ctx, sx + 1 + eyeShift, headY + 3, 1, 1, '#14181f');
-  } else {
-    // Hooded back of head
-    drawPixelRect(ctx, sx - 3, headY + 1, 6, 4, palette.coat);
-  }
-
-  // Held weapon in front/side
-  const handY = bodyY + 3;
-  drawHeldWeapon(ctx, sx + (facingLeft ? -2 : 2), handY, p.aimAngle, p.heldWeaponId, p.recoil, p.meleeSwingTimer);
-
-  // Reloading bar over head
-  if (p.reloading) {
-    const pct = 0.5 + 0.5 * Math.sin(p.animTimeSec * 8);
-    drawPixelRect(ctx, sx - 8, headY - 5, 16, 3, '#101418');
-    drawPixelRect(ctx, sx - 7, headY - 4, Math.round(14 * pct), 1, '#e6b245');
-  }
-
-  if (p.showOverheadName && !p.isMe && p.hp < p.maxHp) {
-    drawPixelRect(ctx, sx - 8, headY - 5, 16, 3, '#111519');
-    drawPixelRect(ctx, sx - 7, headY - 4, Math.max(1, Math.round((14 * p.hp) / Math.max(1, p.maxHp))), 1, '#58b368');
-  }
-}
-
-export interface EnemyDrawParams {
-  kind: EnemyKind;
-  x: number;
-  y: number;
-  angle: number;
-  moving: boolean;
-  hp: number;
-  maxHp: number;
-  alert: string;
-  animTimeSec: number;
-}
-
-export function drawEnemySprite(ctx: CanvasRenderingContext2D, e: EnemyDrawParams): void {
-  const sx = Math.round(e.x);
-  const sy = Math.round(e.y);
-  const dirX = Math.cos(e.angle);
-  const dirY = Math.sin(e.angle);
-  const facingLeft = dirX < 0;
-  const chasing = e.alert === 'chase';
-  const cycle = e.moving ? e.animTimeSec * (e.kind === 'runner' ? 14 : 7.5) : e.animTimeSec * 1.5;
-  const stride = e.moving ? Math.round(Math.sin(cycle) * 2) : 0;
-  const bob = e.moving ? (Math.abs(stride) > 1 ? -1 : 0) : 0;
-
-  if (e.kind === 'beast') {
-    // Elongated quadruped mutant hound rotated cleanly along direction!
-    ctx.fillStyle = 'rgba(0,0,0,0.42)';
-    ctx.fillRect(sx - 7, sy + 2, 14, 5);
+  // Draw laser sight ray first under operator's hands/weapon tip
+  if (!downed && opts.wFlags & WeaponVisualFlag.LASER_ON && opts.laserEnd) {
     ctx.save();
-    ctx.translate(sx, sy);
-    ctx.rotate(e.angle);
-    const lShift = e.moving ? Math.round(Math.sin(cycle) * 2) : 0;
-    // 4 splayed legs
-    drawPixelRect(ctx, -6 + lShift, -6, 3, 3, '#2c221d');
-    drawPixelRect(ctx, -6 - lShift, 3, 3, 3, '#2c221d');
-    drawPixelRect(ctx, 2 - lShift, -6, 3, 3, '#3b2e26');
-    drawPixelRect(ctx, 2 + lShift, 3, 3, 3, '#3b2e26');
-    // Outline + Muscular body
-    drawPixelRect(ctx, -8, -4, 15, 8, '#14100e');
-    drawPixelRect(ctx, -7, -3, 12, 6, '#4f3a2f');
-    drawPixelRect(ctx, -5, -2, 8, 4, '#6b4f3e');
-    // Spine ridges
-    drawPixelRect(ctx, -5, -1, 2, 2, '#2d211b');
-    drawPixelRect(ctx, -1, -1, 2, 2, '#2d211b');
-    // Elongated head & white fangs
-    drawPixelRect(ctx, 4, -3, 6, 6, '#3e2d24');
-    drawPixelRect(ctx, 9, -2, 2, 1, '#e8dfd1');
-    drawPixelRect(ctx, 9, 1, 2, 1, '#e8dfd1');
-    // Glowing yellow-amber predator eyes
-    drawPixelRect(ctx, 7, -2, 1, 1, '#f2b735');
-    drawPixelRect(ctx, 7, 1, 1, 1, '#f2b735');
+    const gunMuzzleX = x + Math.cos(aimAngle) * 26 - Math.sin(aimAngle) * 4;
+    const gunMuzzleY = y + Math.sin(aimAngle) * 26 + Math.cos(aimAngle) * 4;
+    ctx.strokeStyle = 'rgba(218, 52, 42, 0.42)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(gunMuzzleX, gunMuzzleY);
+    ctx.lineTo(opts.laserEnd.x, opts.laserEnd.y);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ff4b3e';
+    ctx.beginPath();
+    ctx.arc(opts.laserEnd.x, opts.laserEnd.y, 2.8, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
-  } else if (e.kind === 'mutant') {
-    // Hulking 26px heavy brute with asymmetrical mutated crushing arm + bone spikes
-    ctx.fillStyle = 'rgba(0,0,0,0.52)';
-    ctx.fillRect(sx - 9, sy + 6, 18, 6);
-    const by = sy - 7 + bob;
-    // Heavy legs
-    drawPixelRect(ctx, sx - 6, sy + 2 + stride, 5, 6, '#1f231e');
-    drawPixelRect(ctx, sx + 1, sy + 2 - stride, 5, 6, '#1a1e19');
-    // Outline + Massive torso
-    drawPixelRect(ctx, sx - 9, by - 5, 18, 16, '#121512');
-    drawPixelRect(ctx, sx - 8, by, 16, 10, '#495443');
-    drawPixelRect(ctx, sx - 6, by + 1, 11, 5, '#66755d');
-    // Crimson exposed muscle + chitin shoulder plates
-    drawPixelRect(ctx, sx - 7, by + 2, 4, 6, '#7a3532');
-    drawPixelRect(ctx, sx + 4, by - 1, 6, 9, '#394235'); // giant right club arm
-    drawPixelRect(ctx, sx + 5, by + 6, 5, 4, '#6e2d2b'); // bloody fist
-    // Bone spikes on shoulders
-    drawPixelRect(ctx, sx - 8, by - 3, 2, 3, '#d4ccb8');
-    drawPixelRect(ctx, sx + 6, by - 4, 2, 4, '#d4ccb8');
-    // Brutal deformed head & triple glowing amber eyes
-    drawPixelRect(ctx, sx - 4, by - 4, 8, 5, '#596150');
-    const ex = facingLeft ? -1 : 1;
-    drawPixelRect(ctx, sx - 2 + ex, by - 2, 1, 1, '#ff9838');
-    drawPixelRect(ctx, sx + 1 + ex, by - 2, 1, 1, '#ff9838');
-    drawPixelRect(ctx, sx + ex, by - 3, 1, 1, '#ffd066');
-  } else if (e.kind === 'runner') {
-    // Lean hunched sprinter with red torn hoodie and bright crimson eyes
-    ctx.fillStyle = 'rgba(0,0,0,0.42)';
-    ctx.fillRect(sx - 5, sy + 5, 10, 4);
-    const by = sy - 4 + bob;
-    drawPixelRect(ctx, sx - 3, sy + 2 + stride, 2, 5, '#1e2126');
-    drawPixelRect(ctx, sx + 1, sy + 2 - stride, 2, 5, '#1a1d22');
-    drawPixelRect(ctx, sx - 5, by - 4, 10, 11, '#141215');
-    // Torn dark-crimson jacket + pale rib streaks
-    drawPixelRect(ctx, sx - 4, by, 8, 6, '#6e2e32');
-    drawPixelRect(ctx, sx - 2, by + 1, 4, 3, '#9c4347');
-    // Clawed outstretched arms aligned lightly toward aim
-    const armDx = Math.round(dirX * 4);
-    const armDy = Math.round(dirY * 2);
-    drawPixelRect(ctx, sx - 5 + armDx, by + armDy, 3, 2, '#99a89a');
-    drawPixelRect(ctx, sx + 2 + armDx, by + armDy, 3, 2, '#99a89a');
-    // Head + glowing bright red eyes
-    drawPixelRect(ctx, sx - 3, by - 4, 6, 4, '#a2b3a3');
-    const ex = facingLeft ? -1 : 1;
-    drawPixelRect(ctx, sx - 2 + ex, by - 2, 1, 1, '#ff3b30');
-    drawPixelRect(ctx, sx + 1 + ex, by - 2, 1, 1, '#ff3b30');
-  } else {
-    // 'infected' (Шатун): shambling undead with outstretched zombie arms
-    ctx.fillStyle = 'rgba(0,0,0,0.42)';
-    ctx.fillRect(sx - 5, sy + 5, 10, 4);
-    const by = sy - 5 + bob;
-    drawPixelRect(ctx, sx - 3, sy + 2 + stride, 3, 5, '#272c33');
-    drawPixelRect(ctx, sx + 1, sy + 2 - stride, 3, 5, '#20242a');
-    drawPixelRect(ctx, sx - 5, by - 5, 10, 12, '#101417');
-    // Tattered olive/grey shirt with dark stains
-    drawPixelRect(ctx, sx - 4, by, 8, 7, '#58695e');
-    drawPixelRect(ctx, sx - 2, by + 2, 4, 3, '#414f46');
-    drawPixelRect(ctx, sx + 1, by + 4, 2, 2, '#692a2a');
-    // Characteristic zombie arms reaching out toward player
-    const rx = Math.round(dirX * 5);
-    const ry = Math.round(dirY * 3);
-    drawPixelRect(ctx, sx - 4 + rx, by + 1 + ry, 3, 2, '#7d947b');
-    drawPixelRect(ctx, sx + 2 + rx, by + 1 + ry, 3, 2, '#7d947b');
-    // Tilted rotting head
-    drawPixelRect(ctx, sx - 3, by - 5, 6, 5, '#82997f');
-    drawPixelRect(ctx, sx - 2, by - 5, 4, 2, '#3d473c');
-    const ex = facingLeft ? -1 : 1;
-    drawPixelRect(ctx, sx - 2 + ex, by - 3, 1, 1, chasing ? '#e67835' : '#cbd49c');
-    drawPixelRect(ctx, sx + 1 + ex, by - 3, 1, 1, chasing ? '#e67835' : '#cbd49c');
   }
 
-  // Damage HP bar when wounded
-  if (e.hp < e.maxHp) {
-    const bw = e.kind === 'mutant' ? 20 : 14;
-    const bx = sx - Math.round(bw / 2);
-    const by = sy - (e.kind === 'mutant' ? 16 : 13);
-    drawPixelRect(ctx, bx - 1, by - 1, bw + 2, 3, '#0f1317');
-    drawPixelRect(ctx, bx, by, Math.max(1, Math.round((bw * e.hp) / Math.max(1, e.maxHp))), 1, '#d64137');
-  }
-}
+  ctx.save();
+  ctx.translate(x, y);
 
-export function drawWorldFlare(ctx: CanvasRenderingContext2D, x: number, y: number, timeSec: number): void {
-  const sx = Math.round(x);
-  const sy = Math.round(y);
-  const flicker = 0.75 + 0.25 * Math.sin(timeSec * 24 + x);
-
-  // Warm ground halo
-  const grad = ctx.createRadialGradient(sx, sy, 1, sx, sy, 16 * flicker);
-  grad.addColorStop(0, 'rgba(255, 110, 72, 0.55)');
-  grad.addColorStop(1, 'rgba(255, 70, 40, 0)');
-  ctx.fillStyle = grad;
+  // Soft elliptical contact shadow
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
   ctx.beginPath();
-  ctx.arc(sx, sy, 16 * flicker, 0, Math.PI * 2);
+  ctx.ellipse(2, 4, downed ? 18 : 15, downed ? 12 : 15, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // Flare casing + glowing tip
-  drawPixelRect(ctx, sx - 3, sy - 1, 6, 2, '#14171c');
-  drawPixelRect(ctx, sx - 2, sy - 1, 4, 1, '#cc392f');
-  drawPixelRect(ctx, sx + 2, sy - 2, 2, 2, flicker > 0.85 ? '#fff2cc' : '#ff8c42');
+  ctx.save();
+  ctx.rotate(aimAngle);
+  if (sneaking) ctx.scale(0.92, 0.92);
+  if (downed) ctx.scale(1.12, 0.85);
+
+  const stride = moving ? Math.sin(timeSec * (opts.sprinting ? 14 : 9)) * 6 : 0;
+
+  // Boots striding
+  ctx.fillStyle = '#21262b';
+  ctx.fillRect(-5 + stride, -11, 9, 6);
+  ctx.fillRect(-5 - stride, 5, 9, 6);
+
+  // Backpack on back (-X side)
+  if (opts.backpackGearId && PACK_COLORS[opts.backpackGearId]) {
+    const pk = PACK_COLORS[opts.backpackGearId];
+    ctx.fillStyle = pk.fill;
+    ctx.fillRect(-10 - pk.w * 0.7, -pk.h * 0.5, pk.w, pk.h);
+    ctx.fillStyle = '#2d3338';
+    ctx.fillRect(-10 - pk.w * 0.3, -pk.h * 0.4, 3, pk.h * 0.8);
+  }
+
+  // Shoulders & Armor Rig
+  const armorCol = (opts.armorId && ARMOR_COLORS[opts.armorId]) || '#4d5761';
+  ctx.fillStyle = armorCol;
+  ctx.beginPath();
+  ctx.roundRect(-9, -15, 18, 30, 6);
+  ctx.fill();
+
+  if (opts.armorId === 'exo_rig') {
+    ctx.fillStyle = '#8b96a1';
+    ctx.fillRect(-6, -17, 10, 4);
+    ctx.fillRect(-6, 13, 10, 4);
+  } else if (opts.armorId === 'plate_carrier' || opts.armorId === 'vest') {
+    ctx.fillStyle = '#2e352b';
+    ctx.fillRect(-5, -10, 12, 20);
+  }
+
+  // Hands clasping weapon
+  const def = opts.heldWeaponId ? ITEMS[opts.heldWeaponId] : null;
+  const isMelee = Boolean(def?.melee) || opts.heldWeaponId === null;
+  ctx.fillStyle = '#cba887';
+  if (!downed) {
+    ctx.beginPath();
+    ctx.arc(10, 7, 4, 0, Math.PI * 2);
+    ctx.arc(isMelee ? 4 : 15, isMelee ? -8 : 1, 4, 0, Math.PI * 2);
+    ctx.fill();
+    drawHeldWeapon(ctx, opts.heldWeaponId, opts.wFlags, isMelee);
+  }
+
+  // Head / Mask / Helmet
+  ctx.fillStyle = '#d4b392';
+  ctx.beginPath();
+  ctx.arc(0, 0, 9.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (opts.maskId) {
+    // GP-5 rubber gas mask + lenses + snout filter
+    ctx.fillStyle = '#6c736f';
+    ctx.beginPath();
+    ctx.arc(1, 0, 9.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#4e6f7d';
+    ctx.beginPath();
+    ctx.arc(6.5, -3.8, 2.6, 0, Math.PI * 2);
+    ctx.arc(6.5, 3.8, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3d5238';
+    ctx.fillRect(8, -2.8, 6, 5.6);
+  } else {
+    // Dark tactical hair
+    ctx.fillStyle = '#2d2621';
+    ctx.beginPath();
+    ctx.arc(-2, 0, 9, Math.PI * 0.5, Math.PI * 1.5);
+    ctx.fill();
+  }
+
+  if (opts.helmetId === 'cap_kevlar') {
+    ctx.fillStyle = '#455440';
+    ctx.beginPath();
+    ctx.arc(-0.5, 0, 10.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#313d2e';
+    ctx.fillRect(5, -6, 6, 12);
+  } else if (opts.helmetId === 'helmet_altyn') {
+    ctx.fillStyle = '#4f594b';
+    ctx.beginPath();
+    ctx.arc(0, 0, 11.5, 0, Math.PI * 2);
+    ctx.fill();
+    // Altyn lowered armored visor slit
+    ctx.fillStyle = '#5f695a';
+    ctx.fillRect(6, -7, 6, 14);
+    ctx.fillStyle = '#171c21';
+    ctx.fillRect(10.5, -4.5, 1.5, 9);
+  }
+
+  // Jammed bolt smoke wisp
+  if (opts.wFlags & WeaponVisualFlag.JAMMED && !downed) {
+    ctx.fillStyle = 'rgba(220, 95, 70, 0.78)';
+    ctx.beginPath();
+    ctx.arc(18, 4 + Math.sin(timeSec * 12) * 2, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+
+  // Operator nameplate & HP bar above head
+  ctx.font = '600 11px monospace';
+  ctx.textAlign = 'center';
+  const label = downed ? `${opts.name} [РАНЕН]` : opts.name;
+  ctx.fillStyle = 'rgba(10, 13, 17, 0.72)';
+  const tw = ctx.measureText(label).width + 10;
+  ctx.fillRect(-tw * 0.5, -34, tw, 15);
+  ctx.fillStyle = downed ? '#d96b59' : opts.isMe ? '#eae2cf' : '#96bfa1';
+  ctx.fillText(label, 0, -23);
+
+  if (opts.hp < opts.maxHp) {
+    const bw = 34;
+    const pct = Math.max(0, Math.min(1, opts.hp / Math.max(1, opts.maxHp)));
+    ctx.fillStyle = '#181d22';
+    ctx.fillRect(-bw * 0.5, -40, bw, 4);
+    ctx.fillStyle = pct > 0.5 ? PALETTE.healthGreen : pct > 0.25 ? PALETTE.healthWarn : PALETTE.healthCrit;
+    ctx.fillRect(-bw * 0.5, -40, bw * pct, 4);
+  }
+
+  ctx.restore();
+}
+
+export function drawEnemy(ctx: CanvasRenderingContext2D, e: EnemySnapshot, timeSec: number): void {
+  ctx.save();
+  ctx.translate(e.x, e.y);
+
+  const isBoss = e.kind === 'boss_chemist' || e.kind === 'boss_warden';
+  const rad =
+    e.kind === 'crawler' || e.kind === 'beast'
+      ? 13.5
+      : e.kind === 'mutant'
+        ? 20
+        : isBoss
+          ? 21
+          : 15.5;
+
+  // Boss telegraphed windup danger ring
+  if (e.windup) {
+    const pulse = 0.45 + 0.35 * Math.sin(timeSec * 24);
+    ctx.strokeStyle = e.kind === 'boss_chemist' ? `rgba(145, 201, 62, ${pulse})` : `rgba(218, 66, 52, ${pulse})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 36 + Math.sin(timeSec * 12) * 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+  ctx.beginPath();
+  ctx.ellipse(2, 4, rad + 2, rad + 1, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.save();
+  ctx.rotate(e.angle);
+
+  switch (e.kind) {
+    case 'crawler': {
+      ctx.fillStyle = '#47423c';
+      ctx.fillRect(-14, -10, 22, 20);
+      ctx.fillStyle = '#736559';
+      ctx.beginPath();
+      ctx.arc(5, 0, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#635347';
+      ctx.fillRect(6, -12, 10, 4);
+      ctx.fillRect(6, 8, 10, 4);
+      break;
+    }
+
+    case 'infected': {
+      ctx.fillStyle = '#4c5952';
+      ctx.beginPath();
+      ctx.roundRect(-8, -14, 16, 28, 5);
+      ctx.fill();
+      ctx.fillStyle = '#7a8a78';
+      ctx.fillRect(4, -13, 10, 5);
+      ctx.fillRect(4, 8, 10, 5);
+      ctx.beginPath();
+      ctx.arc(1, 0, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+
+    case 'runner': {
+      ctx.fillStyle = '#753832';
+      ctx.beginPath();
+      ctx.roundRect(-8, -13, 16, 26, 5);
+      ctx.fill();
+      ctx.fillStyle = '#b0564b';
+      ctx.fillRect(6, -12, 12, 4);
+      ctx.fillRect(6, 8, 12, 4);
+      ctx.fillStyle = '#876f69';
+      ctx.beginPath();
+      ctx.arc(2, 0, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#d9483b';
+      ctx.fillRect(8, -3, 2, 2);
+      ctx.fillRect(8, 1, 2, 2);
+      break;
+    }
+
+    case 'spitter': {
+      ctx.fillStyle = '#3d4f38';
+      ctx.beginPath();
+      ctx.roundRect(-10, -15, 20, 30, 8);
+      ctx.fill();
+      ctx.fillStyle = '#8cc43d';
+      ctx.beginPath();
+      ctx.arc(-3, -7, 4.5, 0, Math.PI * 2);
+      ctx.arc(-4, 6, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#637d57';
+      ctx.beginPath();
+      ctx.arc(3, 0, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+
+    case 'beast': {
+      ctx.fillStyle = '#523b32';
+      ctx.beginPath();
+      ctx.ellipse(-2, 0, 15, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#6e4e40';
+      ctx.beginPath();
+      ctx.arc(10, 0, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e0b341';
+      ctx.fillRect(13, -4, 3, 2.5);
+      ctx.fillRect(13, 1.5, 3, 2.5);
+      break;
+    }
+
+    case 'raider': {
+      ctx.fillStyle = '#363d45';
+      ctx.beginPath();
+      ctx.roundRect(-9, -15, 18, 30, 5);
+      ctx.fill();
+      // Raider AK rifle
+      ctx.fillStyle = '#1f2429';
+      ctx.fillRect(6, 2, 22, 4);
+      ctx.fillStyle = '#734427';
+      ctx.fillRect(12, 2, 6, 4);
+      // Balaclava head
+      ctx.fillStyle = '#24292e';
+      ctx.beginPath();
+      ctx.arc(0, 0, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#cfa885';
+      ctx.fillRect(5, -4, 3, 8);
+      break;
+    }
+
+    case 'mutant': {
+      ctx.fillStyle = '#4a4e54';
+      ctx.beginPath();
+      ctx.roundRect(-13, -19, 26, 38, 8);
+      ctx.fill();
+      ctx.fillStyle = '#686e75';
+      ctx.beginPath();
+      ctx.arc(8, -15, 8, 0, Math.PI * 2);
+      ctx.arc(8, 15, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#735852';
+      ctx.beginPath();
+      ctx.arc(4, 0, 10, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+
+    case 'boss_chemist': {
+      // Glowing backpack acid vats
+      ctx.fillStyle = '#2a382c';
+      ctx.fillRect(-16, -15, 10, 30);
+      ctx.fillStyle = '#8cc43d';
+      ctx.fillRect(-14, -12, 6, 10);
+      ctx.fillRect(-14, 2, 6, 10);
+      // Heavy hazmat suit
+      ctx.fillStyle = '#8c7d3e';
+      ctx.beginPath();
+      ctx.roundRect(-10, -18, 22, 36, 8);
+      ctx.fill();
+      ctx.fillStyle = '#2a3036';
+      ctx.beginPath();
+      ctx.arc(4, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a3e048';
+      ctx.fillRect(11, -5, 4, 10);
+      break;
+    }
+
+    case 'boss_warden': {
+      // Armored Depot Juggernaut Exo-Suit
+      ctx.fillStyle = '#2f3740';
+      ctx.beginPath();
+      ctx.roundRect(-13, -21, 26, 42, 7);
+      ctx.fill();
+      ctx.fillStyle = '#63707d';
+      ctx.fillRect(-9, -23, 14, 7);
+      ctx.fillRect(-9, 16, 14, 7);
+      // Heavy Machine Gun
+      ctx.fillStyle = '#1b2024';
+      ctx.fillRect(8, 2, 26, 6);
+      // Riot helmet
+      ctx.fillStyle = '#3d4652';
+      ctx.beginPath();
+      ctx.arc(3, 0, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#db4439';
+      ctx.fillRect(12, -5, 2.5, 10);
+      break;
+    }
+  }
+
+  ctx.restore();
+
+  if (e.hp < e.maxHp || isBoss) {
+    const bw = isBoss ? 48 : 30;
+    const pct = Math.max(0, Math.min(1, e.hp / Math.max(1, e.maxHp)));
+    ctx.fillStyle = 'rgba(14, 17, 21, 0.85)';
+    ctx.fillRect(-bw * 0.5, -rad - 12, bw, isBoss ? 6 : 4);
+    ctx.fillStyle = isBoss ? '#d9a441' : '#c9433a';
+    ctx.fillRect(-bw * 0.5, -rad - 12, bw * pct, isBoss ? 6 : 4);
+  }
+
+  ctx.restore();
 }

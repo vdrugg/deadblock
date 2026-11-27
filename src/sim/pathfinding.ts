@@ -5,6 +5,7 @@ export interface FlowField {
   dist: Int16Array;
 }
 
+const TOTAL_CELLS = MAP_SIZE * MAP_SIZE;
 const DIRS: readonly [number, number][] = [
   [1, 0],
   [-1, 0],
@@ -12,24 +13,34 @@ const DIRS: readonly [number, number][] = [
   [0, -1],
 ];
 
+// Persistent zero-allocation scratch arrays for local A*
+const astarStamp = new Uint32Array(TOTAL_CELLS);
+const astarClosed = new Uint32Array(TOTAL_CELLS);
+const astarG = new Int16Array(TOTAL_CELLS);
+const astarCame = new Int32Array(TOTAL_CELLS);
+const astarOpen = new Int32Array(TOTAL_CELLS);
+let globalStamp = 1;
+
 function isEnemyPassable(tile: TileKind, canBreakDoors: boolean): boolean {
   if (!blocksMovement(tile)) return true;
   if (canBreakDoors && (tile === TileKind.DOOR_CLOSED || tile === TileKind.DOOR_LOCKED)) return true;
   return false;
 }
 
-/** Computes multi-source BFS distance map across the 64x64 grid in < 0.3 ms. */
+/** Multi-source BFS distance map on 80x80 grid with optional reusable buffers & early maxDist cut. */
 export function computeFlowField(
   tiles: Uint8Array,
   targets: readonly { x: number; y: number }[],
   canBreakDoors: boolean,
+  reuseDist?: Int16Array,
+  reuseQueue?: Int32Array,
+  maxTileDist = 42,
 ): FlowField {
-  const total = MAP_SIZE * MAP_SIZE;
-  const dist = new Int16Array(total);
+  const dist = reuseDist && reuseDist.length === TOTAL_CELLS ? reuseDist : new Int16Array(TOTAL_CELLS);
   dist.fill(-1);
   if (targets.length === 0) return { dist };
 
-  const queue = new Int32Array(total);
+  const queue = reuseQueue && reuseQueue.length === TOTAL_CELLS ? reuseQueue : new Int32Array(TOTAL_CELLS);
   let head = 0;
   let tail = 0;
 
@@ -46,6 +57,7 @@ export function computeFlowField(
   while (head < tail) {
     const idx = queue[head++];
     const d = dist[idx];
+    if (d >= maxTileDist) continue;
     const cx = idx % MAP_SIZE;
     const cy = (idx / MAP_SIZE) | 0;
 
@@ -99,7 +111,7 @@ export function sampleFlowDirection(
   return { dx: (cx - x) / len, dy: (cy - y) / len };
 }
 
-/** Local A* with strict node budget (default 64) for noise investigation without polluting chase FlowField. */
+/** Zero-allocation local A* with bounded expansion budget for investigation paths. */
 export function findNextStepAStar(
   tiles: Uint8Array,
   sx: number,
@@ -107,7 +119,7 @@ export function findNextStepAStar(
   gx: number,
   gy: number,
   canBreakDoors: boolean,
-  maxNodes = 64,
+  maxNodes = 72,
 ): { dx: number; dy: number } | null {
   const stx = Math.max(0, Math.min(MAP_SIZE - 1, Math.floor(sx / TILE_SIZE)));
   const sty = Math.max(0, Math.min(MAP_SIZE - 1, Math.floor(sy / TILE_SIZE)));
@@ -115,36 +127,48 @@ export function findNextStepAStar(
   const gty = Math.max(0, Math.min(MAP_SIZE - 1, Math.floor(gy / TILE_SIZE)));
   if (stx === gtx && sty === gty) return null;
 
+  globalStamp = (globalStamp + 1) >>> 0;
+  if (globalStamp === 0) {
+    astarStamp.fill(0);
+    astarClosed.fill(0);
+    globalStamp = 1;
+  }
+  const stamp = globalStamp;
+
   const startIdx = sty * MAP_SIZE + stx;
   const goalIdx = gty * MAP_SIZE + gtx;
-  const open: number[] = [startIdx];
-  const gScore = new Map<number, number>([[startIdx, 0]]);
-  const cameFrom = new Map<number, number>();
-  const closed = new Set<number>();
+
+  let openLen = 1;
+  astarOpen[0] = startIdx;
+  astarStamp[startIdx] = stamp;
+  astarG[startIdx] = 0;
+  astarCame[startIdx] = -1;
 
   let bestNode = startIdx;
   let bestHeuristic = Math.abs(stx - gtx) + Math.abs(sty - gty);
   let expanded = 0;
 
-  while (open.length > 0 && expanded < maxNodes) {
+  while (openLen > 0 && expanded < maxNodes) {
     let bestPos = 0;
     let bestF = 1e9;
-    for (let i = 0; i < open.length; i++) {
-      const idx = open[i];
+    for (let i = 0; i < openLen; i++) {
+      const idx = astarOpen[i];
       const cx = idx % MAP_SIZE;
       const cy = (idx / MAP_SIZE) | 0;
-      const f = (gScore.get(idx) ?? 0) + Math.abs(cx - gtx) + Math.abs(cy - gty);
+      const f = astarG[idx] + Math.abs(cx - gtx) + Math.abs(cy - gty);
       if (f < bestF) {
         bestF = f;
         bestPos = i;
       }
     }
-    const current = open.splice(bestPos, 1)[0];
+    const current = astarOpen[bestPos];
+    astarOpen[bestPos] = astarOpen[--openLen];
+
     if (current === goalIdx) {
       bestNode = current;
       break;
     }
-    closed.add(current);
+    astarClosed[current] = stamp;
     expanded++;
 
     const cx = current % MAP_SIZE;
@@ -155,28 +179,33 @@ export function findNextStepAStar(
       bestNode = current;
     }
 
+    const nextG = astarG[current] + 1;
     for (const [ox, oy] of DIRS) {
       const nx = cx + ox;
       const ny = cy + oy;
       if (nx < 0 || ny < 0 || nx >= MAP_SIZE || ny >= MAP_SIZE) continue;
       const nIdx = ny * MAP_SIZE + nx;
-      if (closed.has(nIdx)) continue;
+      if (astarClosed[nIdx] === stamp) continue;
       const tile = tiles[nIdx] as TileKind;
       if (nIdx !== goalIdx && !isEnemyPassable(tile, canBreakDoors)) continue;
-      const tentativeG = (gScore.get(current) ?? 0) + 1;
-      if (tentativeG < (gScore.get(nIdx) ?? 1e9)) {
-        cameFrom.set(nIdx, current);
-        gScore.set(nIdx, tentativeG);
-        if (!open.includes(nIdx)) open.push(nIdx);
+
+      if (astarStamp[nIdx] !== stamp) {
+        astarStamp[nIdx] = stamp;
+        astarG[nIdx] = nextG;
+        astarCame[nIdx] = current;
+        astarOpen[openLen++] = nIdx;
+      } else if (nextG < astarG[nIdx]) {
+        astarG[nIdx] = nextG;
+        astarCame[nIdx] = current;
       }
     }
   }
 
   let step = bestNode;
-  while (cameFrom.has(step) && cameFrom.get(step) !== startIdx) {
-    step = cameFrom.get(step)!;
+  while (step >= 0 && astarCame[step] !== -1 && astarCame[step] !== startIdx) {
+    step = astarCame[step];
   }
-  if (step === startIdx) return null;
+  if (step < 0 || step === startIdx) return null;
   const tx = step % MAP_SIZE;
   const ty = (step / MAP_SIZE) | 0;
   const wx = tx * TILE_SIZE + TILE_SIZE * 0.5;
@@ -186,20 +215,21 @@ export function findNextStepAStar(
   return { dx: (wx - sx) / len, dy: (wy - sy) / len };
 }
 
-/** Resolves circle-vs-tile AABB overlaps cleanly so actors slide along walls without clipping. */
+/** Resolves circle-vs-tile AABB overlaps cleanly so actors slide along 48px walls without clipping. */
 export function resolveCircleTileCollisions(
   tiles: Uint8Array,
   x: number,
   y: number,
   radius: number,
 ): { x: number; y: number } {
+  const pad = Math.max(4, Math.round(TILE_SIZE * 0.125));
   let rx = Math.max(radius, Math.min(MAP_SIZE * TILE_SIZE - radius, x));
   let ry = Math.max(radius, Math.min(MAP_SIZE * TILE_SIZE - radius, y));
 
-  const minTx = Math.max(0, Math.floor((rx - radius - 2) / TILE_SIZE));
-  const maxTx = Math.min(MAP_SIZE - 1, Math.floor((rx + radius + 2) / TILE_SIZE));
-  const minTy = Math.max(0, Math.floor((ry - radius - 2) / TILE_SIZE));
-  const maxTy = Math.min(MAP_SIZE - 1, Math.floor((ry + radius + 2) / TILE_SIZE));
+  const minTx = Math.max(0, Math.floor((rx - radius - pad) / TILE_SIZE));
+  const maxTx = Math.min(MAP_SIZE - 1, Math.floor((rx + radius + pad) / TILE_SIZE));
+  const minTy = Math.max(0, Math.floor((ry - radius - pad) / TILE_SIZE));
+  const maxTy = Math.min(MAP_SIZE - 1, Math.floor((ry + radius + pad) / TILE_SIZE));
 
   for (let ty = minTy; ty <= maxTy; ty++) {
     for (let tx = minTx; tx <= maxTx; tx++) {
@@ -224,7 +254,6 @@ export function resolveCircleTileCollisions(
           rx += (dx / dist) * push;
           ry += (dy / dist) * push;
         } else {
-          // Fallback push out from tile center
           const cx = left + TILE_SIZE * 0.5;
           const cy = top + TILE_SIZE * 0.5;
           const ox = rx - cx;
@@ -242,7 +271,7 @@ export function resolveCircleTileCollisions(
   return { x: rx, y: ry };
 }
 
-/** Shared deterministic player step used by both authoritative sim and client prediction. */
+/** Shared substepped deterministic movement used by RaidEngine, BaseHubSim & WsClientTransport prediction. */
 export function stepPlayerMove(
   tiles: Uint8Array,
   x: number,
@@ -256,7 +285,17 @@ export function stepPlayerMove(
   const len = Math.hypot(moveX, moveY);
   const nx = len > 1 ? moveX / len : moveX;
   const ny = len > 1 ? moveY / len : moveY;
-  const nextX = x + nx * speedPxPerSec * dtSec;
-  const nextY = y + ny * speedPxPerSec * dtSec;
-  return resolveCircleTileCollisions(tiles, nextX, nextY, radius);
+  const totalDx = nx * speedPxPerSec * dtSec;
+  const totalDy = ny * speedPxPerSec * dtSec;
+  const moveDist = Math.hypot(totalDx, totalDy);
+  const steps = Math.max(1, Math.ceil(moveDist / Math.max(2, radius * 0.5)));
+
+  let cx = x;
+  let cy = y;
+  for (let i = 0; i < steps; i++) {
+    const res = resolveCircleTileCollisions(tiles, cx + totalDx / steps, cy + totalDy / steps, radius);
+    cx = res.x;
+    cy = res.y;
+  }
+  return { x: cx, y: cy };
 }

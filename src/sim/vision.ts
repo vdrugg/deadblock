@@ -7,6 +7,8 @@ export function blocksMovement(tile: TileKind): boolean {
     tile === TileKind.WINDOW_BROKEN ||
     tile === TileKind.DOOR_CLOSED ||
     tile === TileKind.DOOR_LOCKED ||
+    tile === TileKind.DOOR_KEYCARD ||
+    tile === TileKind.RUBBLE ||
     tile === TileKind.LOW_COVER
   );
 }
@@ -15,7 +17,9 @@ export function blocksSight(tile: TileKind): boolean {
   return (
     tile === TileKind.WALL_SOLID ||
     tile === TileKind.DOOR_CLOSED ||
-    tile === TileKind.DOOR_LOCKED
+    tile === TileKind.DOOR_LOCKED ||
+    tile === TileKind.DOOR_KEYCARD ||
+    tile === TileKind.RUBBLE
   );
 }
 
@@ -23,7 +27,9 @@ export function blocksBullet(tile: TileKind): boolean {
   return (
     tile === TileKind.WALL_SOLID ||
     tile === TileKind.DOOR_CLOSED ||
-    tile === TileKind.DOOR_LOCKED
+    tile === TileKind.DOOR_LOCKED ||
+    tile === TileKind.DOOR_KEYCARD ||
+    tile === TileKind.RUBBLE
   );
 }
 
@@ -69,14 +75,26 @@ export function castRayGridDDA(
 
   const brokenWindows: { tx: number; ty: number }[] = [];
   let dist = 0;
+  const maxIter = MAP_SIZE * 2 + 16;
 
-  for (let iter = 0; iter < 128; iter++) {
+  for (let iter = 0; iter < maxIter; iter++) {
+    if (tMaxX < tMaxY) {
+      dist = tMaxX;
+      tMaxX += tDeltaX;
+      tx += stepX;
+    } else {
+      dist = tMaxY;
+      tMaxY += tDeltaY;
+      ty += stepY;
+    }
+
+    if (dist >= maxDistPx) break;
+
     if (tx < 0 || ty < 0 || tx >= MAP_SIZE || ty >= MAP_SIZE) {
-      const clamped = Math.min(dist, maxDistPx);
       return {
-        x: x0 + dx * clamped,
-        y: y0 + dy * clamped,
-        dist: clamped,
+        x: x0 + dx * dist,
+        y: y0 + dy * dist,
+        dist,
         hitWall: true,
         hitTx: tx,
         hitTy: ty,
@@ -89,41 +107,16 @@ export function castRayGridDDA(
     if (options.recordWindows && tile === TileKind.WINDOW) {
       brokenWindows.push({ tx, ty });
     }
-
-    const blocked = options.stopOnBulletBlock ? blocksBullet(tile) : blocksSight(tile);
-    if (blocked && iter > 0) {
-      const clamped = Math.min(dist, maxDistPx);
+    const blocking = options.stopOnBulletBlock ? blocksBullet(tile) : blocksSight(tile);
+    if (blocking) {
       return {
-        x: x0 + dx * clamped,
-        y: y0 + dy * clamped,
-        dist: clamped,
+        x: x0 + dx * dist,
+        y: y0 + dy * dist,
+        dist,
         hitWall: true,
         hitTx: tx,
         hitTy: ty,
         hitTile: tile,
-        brokenWindows,
-      };
-    }
-
-    if (tMaxX < tMaxY) {
-      dist = tMaxX;
-      tMaxX += tDeltaX;
-      tx += stepX;
-    } else {
-      dist = tMaxY;
-      tMaxY += tDeltaY;
-      ty += stepY;
-    }
-
-    if (dist >= maxDistPx) {
-      return {
-        x: x0 + dx * maxDistPx,
-        y: y0 + dy * maxDistPx,
-        dist: maxDistPx,
-        hitWall: false,
-        hitTx: -1,
-        hitTy: -1,
-        hitTile: null,
         brokenWindows,
       };
     }
@@ -145,12 +138,12 @@ export function hasLineOfSight(tiles: Uint8Array, x1: number, y1: number, x2: nu
   const dx = x2 - x1;
   const dy = y2 - y1;
   const dist = Math.hypot(dx, dy);
-  if (dist < 4) return true;
+  if (dist < TILE_SIZE * 0.25) return true;
   const hit = castRayGridDDA(tiles, x1, y1, Math.atan2(dy, dx), dist);
-  return !hit.hitWall || hit.dist >= dist - 2;
+  return !hit.hitWall || hit.dist >= dist - TILE_SIZE * 0.125;
 }
 
-/** Counts distinct wall/closed-door tiles crossed between two world coordinates. */
+/** Counts distinct wall/closed-door/rubble tiles crossed between two world coordinates. */
 export function countWallsBetween(tiles: Uint8Array, x1: number, y1: number, x2: number, y2: number): number {
   const dist = Math.hypot(x2 - x1, y2 - y1);
   if (dist < TILE_SIZE) return 0;

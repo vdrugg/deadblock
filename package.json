@@ -1,8 +1,8 @@
 {
   "name": "deadblock",
   "productName": "DEADBLOCK",
-  "version": "0.1.0",
-  "description": "DEADBLOCK — 2D pixel-art co-op LAN extraction survival game.",
+  "version": "0.2.0",
+  "description": "DEADBLOCK — 2D HD pixel-art co-op LAN extraction survival game.",
   "main": "dist-electron/main.cjs",
   "author": "Кирилл",
   "license": "MIT",

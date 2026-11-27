@@ -1,541 +1,479 @@
 import './ui/styles.css';
 import {
+  StatusFlag,
   TICK_MS,
-  type BaseInteractId,
-  type ClientActionMsg,
-  type DistrictId,
+  TileKind,
   type LanBeaconGame,
   type LanInterfaceInfo,
   type SessionTransport,
-  type SimEvent,
   type SimSnapshot,
+  type TelemetryStats,
 } from '../protocol';
 import { SoundEngine } from './audio/sfx';
 import {
   detectRunMode,
+  getPlayerToken,
   getStoredPlayerName,
   nativeBridge,
   setStoredPlayerName,
 } from './env';
 import { InputController } from './input/controls';
-import { LocalLoopbackTransport, WsClientTransport } from './net/transport';
+import { SoloWebTransport, WsClientTransport } from './net/transport';
 import { GameRenderer } from './render/renderer';
-import { renderRaidHud, type ToastItem } from './ui/hud';
-import { renderBaseScreen, renderStartScreen, type SelectedSlotState } from './ui/screens';
+import { renderRaidHud, resetRaidHudCache, type ToastItem } from './ui/hud';
+import {
+  renderBaseHubHud,
+  renderStartScreen,
+  resolveStationModal,
+  type BaseHubUiState,
+  type BaseModalKind,
+} from './ui/screens';
 
-class DeadblockApp {
-  private canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
-  private uiRoot = document.getElementById('ui-root') as HTMLElement;
-  private renderer = new GameRenderer(this.canvas);
-  private sfx = new SoundEngine();
-  private controls = new InputController(this.canvas, (cx, cy) => this.renderer.screenToWorld(cx, cy));
-  private mode = detectRunMode();
+const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
+const uiRoot = document.getElementById('ui-root') as HTMLElement;
 
-  private transport: SessionTransport | null = null;
-  private latestSnap: SimSnapshot | null = null;
-  private isHost = false;
-  private isLanHost = false;
-  private hostPort = 7777;
-  private hostPin = '';
-  private nics: LanInterfaceInfo[] = [];
-  private selectedNicIp = '';
-  private showVirtualNics = false;
-  private firewallPublic = false;
-  private lanGames: LanBeaconGame[] = [];
+const appMode = detectRunMode();
+const playerToken = getPlayerToken();
+let playerName = getStoredPlayerName();
 
-  private selectedSlot: SelectedSlotState | null = null;
-  private activeBaseModal: BaseInteractId | null = null;
-  private previewDistrictId: DistrictId | null = null;
-  private summaryDismissed = false;
-  private copiedToast = false;
-  private startStatus = '';
-  private startError = false;
-  private toasts: ToastItem[] = [];
-
-  private inputTimer: number | null = null;
-  private lastFrameMs = performance.now();
-  private fpsWindow = 0;
-  private fpsClock = performance.now();
-  private currentFps = 60;
-  private lastUiRenderMs = 0;
-  private lastPhaseRendered = '';
-  private lastBaseUiKey = '';
-
-  constructor() {
-    this.controls.onUnlockAudio = () => this.sfx.unlock();
-    this.controls.onSwitchSpectate = () => {
-      if (this.latestSnap?.phase === 'RAID_ACTIVE') {
-        const me = this.latestSnap.players.find((p) => p.id === this.latestSnap!.myPlayerId);
-        if (me && me.status !== 'IN_RAID' && me.status !== 'DOWNED') {
-          this.transport?.sendAction({ t: 'action', action: 'SWITCH_SPECTATE' });
-        }
-      }
-    };
-    this.controls.onBaseInteract = () => {
-      if (this.latestSnap?.phase !== 'LOBBY_BASE' || !this.latestSnap.lobby) return;
-      const me = this.latestSnap.lobby.players.find((p) => p.id === this.latestSnap!.myPlayerId);
-      if (me?.nearInteract) {
-        this.sfx.playUiClick();
-        this.openBaseModal(me.nearInteract);
-      }
-    };
-    this.controls.onBaseShortcut = (panel) => {
-      if (this.latestSnap?.phase !== 'LOBBY_BASE') return;
-      this.sfx.playUiClick();
-      if (panel === 'escape') {
-        this.openBaseModal(null);
-      } else {
-        this.openBaseModal(this.activeBaseModal === panel ? null : panel);
-      }
-    };
-
-    window.addEventListener('resize', () => this.renderer.resize());
-
-    if (nativeBridge) {
-      nativeBridge.onLanGames((games) => {
-        this.lanGames = games;
-        if (!this.transport) this.renderStart();
-      });
-      void nativeBridge.discoverLan(true);
+const sfx = new SoundEngine();
+const renderer = new GameRenderer(canvas);
+const controls = new InputController(canvas, {
+  onToggleInventory: () => {
+    if (latestSnap?.phase === 'LOBBY_BASE') {
+      toggleBaseModal(baseUiState.activeModal === 'inventory' ? 'none' : 'inventory');
     }
-
-    void this.boot();
-  }
-
-  private openBaseModal(modal: BaseInteractId | null): void {
-    this.activeBaseModal = modal;
-    this.selectedSlot = null;
-    if (!modal) this.previewDistrictId = null;
-    this.controls.setInputMode(
-      this.latestSnap?.phase === 'RAID_ACTIVE'
-        ? 'raid'
-        : this.latestSnap?.phase === 'LOBBY_BASE'
-          ? 'base'
-          : 'none',
-      this.activeBaseModal !== null,
-    );
-    this.renderLobby(true);
-  }
-
-  private async boot(): Promise<void> {
-    if (nativeBridge) {
-      const activeHost = await nativeBridge.getHostInfo();
-      if (activeHost && activeHost.running) {
-        this.isHost = true;
-        this.isLanHost = activeHost.lan;
-        this.hostPort = activeHost.port;
-        this.hostPin = activeHost.pin;
-        await this.refreshHostNetworkInfo();
-        await this.connectWs('ELECTRON_HOST', '127.0.0.1', activeHost.port, activeHost.pin, activeHost.hostToken);
-        requestAnimationFrame(this.frame);
-        return;
-      }
+  },
+  onToggleMap: () => {
+    if (latestSnap?.phase === 'LOBBY_BASE') {
+      toggleBaseModal(baseUiState.activeModal === 'zone_map' ? 'none' : 'zone_map');
     }
-
-    if (this.mode === 'LAN_WEB') {
-      const params = new URLSearchParams(window.location.search);
-      const pin = params.get('pin');
-      if (pin) {
-        await this.connectWs('LAN_WEB', window.location.hostname || '127.0.0.1', Number(window.location.port || '7777'), pin);
-      } else {
-        this.renderStart();
-      }
-    } else {
-      this.renderStart();
+  },
+  onToggleTraders: () => {
+    if (latestSnap?.phase === 'LOBBY_BASE') {
+      toggleBaseModal(baseUiState.activeModal === 'traders' ? 'none' : 'traders');
     }
-
-    requestAnimationFrame(this.frame);
-  }
-
-  private async refreshHostNetworkInfo(): Promise<void> {
-    if (!nativeBridge) return;
-    this.nics = await nativeBridge.getLocalIps();
-    if (!this.selectedNicIp || !this.nics.some((n) => n.address === this.selectedNicIp)) {
-      this.selectedNicIp = this.nics.find((n) => n.kind !== 'virtual')?.address ?? this.nics[0]?.address ?? '127.0.0.1';
+  },
+  onToggleModules: () => {
+    if (latestSnap?.phase === 'LOBBY_BASE') {
+      toggleBaseModal(baseUiState.activeModal === 'modules' ? 'none' : 'modules');
     }
-    const fw = await nativeBridge.checkFirewallProfile();
-    this.firewallPublic = fw.isPublic;
-  }
-
-  private renderStart(): void {
-    this.controls.setInputMode('none', false);
-    this.activeBaseModal = null;
-    this.lastBaseUiKey = '';
-    const nb = nativeBridge;
-    renderStartScreen(this.uiRoot, {
-      mode: this.mode,
-      playerName: getStoredPlayerName(),
-      lanGames: this.lanGames,
-      statusMessage: this.startStatus,
-      isError: this.startError,
-      onNameChange: (n) => setStoredPlayerName(n),
-      onStartSolo: () => void this.startSolo(),
-      onHostLan: () => void this.startLanHost(),
-      onJoinLan: (addr, port, pin) =>
-        void this.connectWs(this.mode === 'ELECTRON' ? 'ELECTRON_CLIENT' : 'LAN_WEB', addr, port, pin),
-      onQuit: nb ? () => void nb.quit() : undefined,
-    });
-  }
-
-  private async startSolo(): Promise<void> {
-    this.sfx.unlock();
-    this.sfx.playUiClick();
-    this.startStatus = '';
-    this.startError = false;
-
-    if (nativeBridge) {
-      const res = await nativeBridge.startHost({ lan: false, hostName: getStoredPlayerName() });
-      if (!res.ok || !res.port || !res.pin) {
-        this.startStatus = res.error || 'Не удалось запустить локальный сервер.';
-        this.startError = true;
-        this.renderStart();
-        return;
-      }
-      this.isHost = true;
-      this.isLanHost = false;
-      this.hostPort = res.port;
-      this.hostPin = res.pin;
-      await this.connectWs('ELECTRON_HOST', '127.0.0.1', res.port, res.pin, res.hostToken);
-      return;
+  },
+  onEscape: () => {
+    if (latestSnap?.phase === 'LOBBY_BASE' && baseUiState.activeModal !== 'none') {
+      toggleBaseModal('none');
+    } else if (latestSnap?.phase === 'RAID_ACTIVE' && (latestSnap.openContainer || latestSnap.lockpickPrompt)) {
+      transport?.sendAction({ t: 'action', action: 'LOOT_CLOSE' });
     }
-
-    this.isHost = true;
-    this.isLanHost = false;
-    const t = new LocalLoopbackTransport();
-    this.bindTransport(t);
-    await t.connect();
-  }
-
-  private async startLanHost(): Promise<void> {
-    if (!nativeBridge) return;
-    this.sfx.unlock();
-    this.sfx.playUiClick();
-    const res = await nativeBridge.startHost({ lan: true, hostName: getStoredPlayerName() });
-    if (!res.ok || !res.port || !res.pin) {
-      this.startStatus = res.error || 'Ошибка создания LAN-хоста.';
-      this.startError = true;
-      this.renderStart();
-      return;
+  },
+  onBaseInteract: () => {
+    if (latestSnap?.phase !== 'LOBBY_BASE' || baseUiState.activeModal !== 'none') return;
+    const me = latestSnap.lobby?.players.find((p) => p.id === latestSnap!.myPlayerId);
+    if (me?.nearInteract) {
+      toggleBaseModal(resolveStationModal(me.nearInteract, latestSnap));
     }
-    this.isHost = true;
-    this.isLanHost = true;
-    this.hostPort = res.port;
-    this.hostPin = res.pin;
-    await this.refreshHostNetworkInfo();
-    await this.connectWs('ELECTRON_HOST', '127.0.0.1', res.port, res.pin, res.hostToken);
-  }
-
-  private async connectWs(
-    mode: 'LAN_WEB' | 'ELECTRON_HOST' | 'ELECTRON_CLIENT',
-    addr: string,
-    port: number,
-    pin: string,
-    tokenOverride?: string,
-  ): Promise<void> {
-    this.sfx.unlock();
-    this.startStatus = 'Подключение к серверу...';
-    this.startError = false;
-    if (mode !== 'ELECTRON_HOST') {
-      this.isHost = false;
-      this.isLanHost = false;
+  },
+  onUseBeltSlot: (idx) => {
+    if (latestSnap?.phase === 'RAID_ACTIVE') {
+      transport?.sendAction({ t: 'action', action: 'USE_RAID_BELT', beltIndex: idx });
     }
-    this.renderStart();
+  },
+});
 
-    const t = new WsClientTransport(mode, addr, port, pin, tokenOverride);
-    this.bindTransport(t);
-    try {
-      await t.connect();
-    } catch {
-      if (this.transport === t) {
-        t.disconnect();
-        this.transport = null;
-      }
-      this.renderStart();
-    }
+controls.setBlockingChecker(() => {
+  if (!latestSnap) return true;
+  if (latestSnap.phase === 'LOBBY_BASE' && baseUiState.activeModal !== 'none') return true;
+  if (latestSnap.phase === 'RAID_ACTIVE' && (latestSnap.openContainer !== null || latestSnap.lockpickPrompt !== null)) {
+    return true;
   }
+  return false;
+});
 
-  private bindTransport(t: SessionTransport): void {
-    this.cleanupTransport();
-    this.transport = t;
+let transport: SessionTransport | null = null;
+let latestSnap: SimSnapshot | null = null;
+let unsubFns: (() => void)[] = [];
+let seqCounter = 1;
+let inputTimer: ReturnType<typeof setInterval> | null = null;
 
-    t.onStatus((st, detail) => {
-      if (st === 'error') {
-        this.startStatus = detail || 'Ошибка соединения';
-        this.startError = true;
-      } else if (st === 'connecting' && detail) {
-        this.pushToast(detail, 'warn');
-      } else if (st === 'disconnected') {
-        this.latestSnap = null;
-        this.renderStart();
-      }
-    });
+// Start-screen & LAN state
+let lanGames: LanBeaconGame[] = [];
+let startStatus = '';
+let startIsError = false;
+let isLanHost = false;
+let isHost = false;
+let hostPort = 7777;
+let hostPin = '';
+let localNics: LanInterfaceInfo[] = [];
+let selectedNicIp = '127.0.0.1';
+let showVirtualNics = false;
+let firewallIsPublic = false;
 
-    t.onEvents((events) => this.handleEvents(events));
+// Walkable Base Hub UI state (must not reset at 20Hz while walking!)
+const baseUiState: BaseHubUiState = {
+  activeModal: 'none',
+  stash: { selectedSlot: null, craftFilter: 'all', modWeaponTarget: null },
+  modules: { wipeBunker: true, selectedTotemId: 'totem_pack' },
+  traders: { activeTraderId: 'prapor', subTab: 'buy' },
+};
+let lastBaseUiKey = '';
 
-    t.onSnapshot((snap) => {
-      const prevPhase = this.latestSnap?.phase;
-      this.latestSnap = snap;
-      if (snap.phase === 'LOBBY_BASE') {
-        if (prevPhase !== 'LOBBY_BASE') {
-          this.activeBaseModal = null;
-          this.summaryDismissed = false;
-          this.previewDistrictId = null;
-          this.selectedSlot = null;
-          this.controls.setInputMode('base', false);
-          if (this.isLanHost) void this.refreshHostNetworkInfo();
-          this.renderLobby(true);
-        } else {
-          this.renderLobby(false);
-        }
-      } else if (snap.phase === 'RAID_ACTIVE') {
-        if (prevPhase !== 'RAID_ACTIVE') {
-          this.activeBaseModal = null;
-          this.selectedSlot = null;
-          this.controls.setInputMode('raid', false);
-          this.renderHud(true);
-        }
-      }
-    });
+// Raid toasts & telemetry
+let toasts: ToastItem[] = [];
+let showTelemetry = false;
+let fps = 60;
+let fpsFrames = 0;
+let fpsLastTime = performance.now();
+let prevTickMouseAim = 0;
 
-    if (this.inputTimer !== null) window.clearInterval(this.inputTimer);
-    this.inputTimer = window.setInterval(() => {
-      if (!this.transport || !this.latestSnap) return;
-      const viewSnap =
-        this.transport instanceof WsClientTransport
-          ? this.transport.interpolateSnapshot(this.latestSnap)
-          : this.latestSnap;
-
-      if (viewSnap.phase === 'RAID_ACTIVE') {
-        const me = viewSnap.players.find((p) => p.id === viewSnap.myPlayerId);
-        if (!me) return;
-        const cmd = this.controls.sampleCmd(me.x, me.y, this.latestSnap.tick);
-        this.transport.sendInput(cmd);
-      } else if (viewSnap.phase === 'LOBBY_BASE' && viewSnap.lobby) {
-        const me = viewSnap.lobby.players.find((p) => p.id === viewSnap.myPlayerId);
-        if (!me) return;
-        const cmd = this.controls.sampleCmd(me.x, me.y, 0);
-        this.transport.sendInput(cmd);
-      }
-    }, TICK_MS);
-  }
-
-  private cleanupTransport(): void {
-    if (this.inputTimer !== null) {
-      window.clearInterval(this.inputTimer);
-      this.inputTimer = null;
-    }
-    this.transport?.disconnect();
-    this.transport = null;
-    this.latestSnap = null;
-  }
-
-  private leaveSession(): void {
-    this.cleanupTransport();
-    if (this.isHost && nativeBridge) {
-      void nativeBridge.stopHost();
-    }
-    this.isHost = false;
-    this.isLanHost = false;
-    this.startStatus = '';
-    this.startError = false;
-    this.renderStart();
-  }
-
-  private handleEvents(events: SimEvent[]): void {
-    if (!this.latestSnap) return;
-    const me = this.latestSnap.players.find((p) => p.id === this.latestSnap!.myPlayerId);
-    const lx = me?.x ?? 0;
-    const ly = me?.y ?? 0;
-    this.renderer.pushEvents(events, this.latestSnap.myPlayerId, this.latestSnap.players);
-
-    for (const ev of events) {
-      if (ev.type === 'SHOT_FIRED') {
-        this.sfx.playShot(ev.weaponId, ev.x1, ev.y1, lx, ly);
-      } else if (ev.type === 'MELEE_SWING') {
-        this.sfx.playMelee(ev.x, ev.y, lx, ly);
-      } else if (ev.type === 'NOISE') {
-        if (ev.source === 'decoy') this.sfx.playDecoyPing(ev.x, ev.y, lx, ly);
-        else if (ev.radius <= 120) this.sfx.playFootstep(ev.x, ev.y, lx, ly, ev.radius);
-      } else if (ev.type === 'DOOR_TOGGLED') {
-        this.sfx.playDoor(ev.tx * 16 + 8, ev.ty * 16 + 8, lx, ly, ev.tile === 4);
-      } else if (ev.type === 'HIT') {
-        this.sfx.playHit(ev.targetType === 'player', ev.x, ev.y, lx, ly);
-      } else if (ev.type === 'LOOT_TAKEN' && ev.playerId === this.latestSnap.myPlayerId) {
-        this.sfx.playLoot();
-      } else if (ev.type === 'SURGE_STARTED') {
-        this.sfx.playSurgeAlarm();
-      } else if (ev.type === 'TOAST') {
-        this.pushToast(ev.text, ev.tone);
-      } else if (ev.type === 'PLAYER_STATUS' && ev.reason) {
-        const who = this.latestSnap.players.find((p) => p.id === ev.playerId)?.name ?? 'Игрок';
-        this.pushToast(`${who}: ${ev.reason}`, ev.status === 'DOWNED' || ev.status === 'DEAD_SPECTATING' ? 'danger' : 'info');
-      }
-    }
-  }
-
-  private pushToast(text: string, tone: ToastItem['tone']): void {
-    this.toasts.push({ text, tone, expiresAt: performance.now() + 4000 });
-    if (this.toasts.length > 4) this.toasts.shift();
-  }
-
-  private computeBaseUiKey(snap: SimSnapshot): string {
-    const lobby = snap.lobby;
-    if (!lobby) return '';
-    const me = lobby.players.find((p) => p.id === snap.myPlayerId);
-    const keyObj = {
-      m: this.activeBaseModal,
-      pd: this.previewDistrictId,
-      sd: this.summaryDismissed,
-      ss: this.selectedSlot,
-      cp: this.copiedToast,
-      nic: this.selectedNicIp,
-      virt: this.showVirtualNics,
-      fw: this.firewallPublic,
-      near: me?.nearInteract ?? null,
-      dist: lobby.districtId,
-      upd: lobby.baseState.stats.raidsPlayed + lobby.baseState.stations.workbench + lobby.baseState.stations.medbay + lobby.baseState.stations.generator + lobby.baseState.stations.radio,
-      pList: lobby.players.map((p) => `${p.id}:${p.name}:${p.ready}:${p.hp}:${p.connected}`),
-      stash: lobby.baseState.stash.map((e) => (e ? `${e.itemId}x${e.qty}` : '_')),
-      prof: snap.myProfile ? JSON.stringify(snap.myProfile) : '',
-      claim: lobby.claimableProfiles.length,
-    };
-    return JSON.stringify(keyObj);
-  }
-
-  private renderLobby(force: boolean): void {
-    if (!this.latestSnap || this.latestSnap.phase !== 'LOBBY_BASE') return;
-    const key = this.computeBaseUiKey(this.latestSnap);
-    if (!force && this.lastPhaseRendered === 'LOBBY_BASE' && key === this.lastBaseUiKey) {
-      return;
-    }
-    this.lastPhaseRendered = 'LOBBY_BASE';
-    this.lastBaseUiKey = key;
-
-    renderBaseScreen(this.uiRoot, {
-      snap: this.latestSnap,
-      isHost: this.isHost,
-      isLanHost: this.isLanHost,
-      hostPort: this.hostPort,
-      hostPin: this.hostPin,
-      nics: this.nics,
-      selectedNicIp: this.selectedNicIp,
-      showVirtualNics: this.showVirtualNics,
-      firewallPublic: this.firewallPublic,
-      selectedSlot: this.selectedSlot,
-      activeModal: this.activeBaseModal,
-      previewDistrictId: this.previewDistrictId,
-      summaryDismissed: this.summaryDismissed,
-      copiedToast: this.copiedToast,
-      onOpenModal: (m) => this.openBaseModal(m),
-      onPreviewDistrict: (did) => {
-        this.previewDistrictId = did;
-        this.renderLobby(true);
-      },
-      onDismissSummary: () => {
-        this.summaryDismissed = true;
-        this.renderLobby(true);
-      },
-      onSelectNic: (ip) => {
-        this.selectedNicIp = ip;
-        this.renderLobby(true);
-      },
-      onToggleVirtualNics: () => {
-        this.showVirtualNics = !this.showVirtualNics;
-        this.renderLobby(true);
-      },
-      onCopyInvite: (url) => {
-        const ta = document.createElement('textarea');
-        ta.value = url;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        try {
-          document.execCommand('copy');
-        } catch {}
-        document.body.removeChild(ta);
-        this.copiedToast = true;
-        this.renderLobby(true);
-        window.setTimeout(() => {
-          this.copiedToast = false;
-          if (this.latestSnap?.phase === 'LOBBY_BASE') this.renderLobby(true);
-        }, 1800);
-      },
-      onSelectSlot: (sel) => {
-        this.selectedSlot = sel;
-        this.renderLobby(true);
-      },
-      onAction: (act: ClientActionMsg) => {
-        this.sfx.playUiClick();
-        this.transport?.sendAction(act);
-      },
-      onLeave: () => this.leaveSession(),
-    });
-  }
-
-  private renderHud(force = false): void {
-    if (!this.latestSnap || !this.transport) return;
-    const now = performance.now();
-    if (!force && now - this.lastUiRenderMs < 100) return;
-    this.lastUiRenderMs = now;
-    this.lastPhaseRendered = 'RAID_ACTIVE';
-
-    const nowMs = performance.now();
-    this.toasts = this.toasts.filter((t) => t.expiresAt > nowMs);
-
-    const tStats = this.transport.getTelemetry();
-    renderRaidHud(this.uiRoot, {
-      snap: this.latestSnap,
-      toasts: this.toasts,
-      showTelemetry: this.controls.showTelemetry,
-      telemetry: {
-        fps: this.currentFps,
-        rttMs: tStats.rttMs ?? 0,
-        jitterMs: tStats.jitterMs ?? 0,
-        snapshotHz: tStats.snapshotHz ?? 20,
-        simStepMs: tStats.simStepMs ?? 0,
-        modeLabel: tStats.modeLabel ?? this.mode,
-      },
-      muted: this.sfx.isMuted(),
-      onToggleMute: () => {
-        this.sfx.setMuted(!this.sfx.isMuted());
-        this.renderHud(true);
-      },
-      onAction: (act) => this.transport?.sendAction(act),
-    });
-  }
-
-  private frame = (now: number): void => {
-    const dtSec = Math.min(0.1, (now - this.lastFrameMs) / 1000);
-    this.lastFrameMs = now;
-
-    this.fpsWindow++;
-    if (now - this.fpsClock >= 1000) {
-      this.currentFps = this.fpsWindow;
-      this.fpsWindow = 0;
-      this.fpsClock = now;
-    }
-
-    if (this.latestSnap && this.transport) {
-      const renderSnap =
-        this.transport instanceof WsClientTransport
-          ? this.transport.interpolateSnapshot(this.latestSnap)
-          : this.latestSnap;
-
-      if (renderSnap.phase === 'LOBBY_BASE' && renderSnap.lobby) {
-        const me = renderSnap.lobby.players.find((p) => p.id === renderSnap.myPlayerId);
-        const aim = me ? this.controls.computeAimAngle(me.x, me.y) : 0;
-        this.renderer.renderBaseHub(renderSnap, dtSec, this.activeBaseModal ? undefined : aim);
-      } else if (renderSnap.phase === 'RAID_ACTIVE') {
-        const me = renderSnap.players.find((p) => p.id === renderSnap.myPlayerId);
-        const aim = me ? this.controls.computeAimAngle(me.x, me.y) : 0;
-        this.renderer.render(renderSnap, dtSec, this.controls.showMinimap, aim);
-        this.renderHud(this.lastPhaseRendered !== 'RAID_ACTIVE');
-      }
-    }
-
-    requestAnimationFrame(this.frame);
-  };
+function toggleBaseModal(next: BaseModalKind): void {
+  baseUiState.activeModal = next;
+  if (next === 'none') baseUiState.stash.selectedSlot = null;
+  sfx.playUiClick();
+  lastBaseUiKey = '';
+  if (latestSnap?.phase === 'LOBBY_BASE') drawBaseUi();
 }
 
-new DeadblockApp();
+function pushToast(text: string, tone: ToastItem['tone'] = 'info'): void {
+  toasts.push({ text, tone, expiresAt: Date.now() + 3400 });
+  if (toasts.length > 4) toasts.shift();
+}
+
+function resizeCanvas(): void {
+  renderer.resize(window.innerWidth, window.innerHeight);
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'F3') {
+    e.preventDefault();
+    showTelemetry = !showTelemetry;
+  } else if (e.code === 'Space' && latestSnap?.phase === 'RAID_ACTIVE' && latestSnap.lockpickPrompt) {
+    e.preventDefault();
+    document.querySelector<HTMLElement>('[data-lp-strike]')?.click();
+  }
+});
+
+window.addEventListener('mousedown', () => sfx.unlock(), { once: false });
+window.addEventListener('keydown', () => sfx.unlock(), { once: false });
+
+if (nativeBridge) {
+  nativeBridge.onLanGames((games) => {
+    lanGames = games;
+    if (!transport) drawStart();
+  });
+  void nativeBridge.discoverLan(true);
+}
+
+function drawStart(): void {
+  renderStartScreen(uiRoot, {
+    mode: appMode,
+    playerName,
+    lanGames,
+    statusMessage: startStatus,
+    isError: startIsError,
+    onNameChange: (n) => {
+      playerName = n.trim().slice(0, 18) || 'Выживший';
+      setStoredPlayerName(playerName);
+    },
+    onStartSolo: () => void connectSolo(),
+    onHostLan: () => void hostAndConnectLan(),
+    onJoinLan: (addr, port, pin) => void connectWs('ELECTRON_CLIENT', addr, port, pin),
+    onQuit: () => void nativeBridge?.quit(),
+  });
+}
+
+function computeBaseUiKey(snap: SimSnapshot): string {
+  const lobby = snap.lobby;
+  const prof = snap.myProfile;
+  if (!lobby || !prof) return '';
+  const me = lobby.players.find((p) => p.id === snap.myPlayerId);
+  const pSig = lobby.players.map((p) => `${p.id}:${p.ready ? 1 : 0}:${p.heldWeaponId ?? ''}`).join(',');
+  return [
+    lobby.baseRev,
+    snap.profileRev,
+    lobby.districtId,
+    me?.nearInteract ?? '',
+    pSig,
+    baseUiState.activeModal,
+    selectedNicIp,
+    showVirtualNics,
+    toasts.map((t) => t.text).join('|'),
+  ].join('|');
+}
+
+function drawBaseUi(force = false): void {
+  if (!latestSnap || latestSnap.phase !== 'LOBBY_BASE') return;
+  const key = computeBaseUiKey(latestSnap);
+  if (!force && key === lastBaseUiKey) return;
+  lastBaseUiKey = key;
+
+  renderBaseHubHud(uiRoot, {
+    snap: latestSnap,
+    isHost,
+    isLanHost,
+    hostPort,
+    hostPin,
+    nics: localNics,
+    selectedNicIp,
+    showVirtualNics,
+    firewallIsPublic,
+    myToken: playerToken,
+    uiState: baseUiState,
+    toasts,
+    onAction: (action) => transport?.sendAction(action),
+    onSelectNic: (ip) => {
+      selectedNicIp = ip;
+      drawBaseUi(true);
+    },
+    onToggleVirtualNics: (show) => {
+      showVirtualNics = show;
+      drawBaseUi(true);
+    },
+    onCopyUrl: (url) => {
+      void navigator.clipboard?.writeText(url);
+      pushToast('Ссылка скопирована! Отправьте другу по Wi-Fi.', 'ok');
+      drawBaseUi(true);
+    },
+    onOpenModal: (m) => toggleBaseModal(m),
+    onLeave: () => leaveSession(),
+  });
+}
+
+async function connectSolo(): Promise<void> {
+  cleanupSession();
+  isHost = true;
+  isLanHost = false;
+  const t = new SoloWebTransport(playerToken, playerName);
+  await attachTransport(t);
+}
+
+async function hostAndConnectLan(): Promise<void> {
+  if (!nativeBridge) return;
+  cleanupSession();
+  startStatus = 'Запуск LAN-сервера...';
+  startIsError = false;
+  drawStart();
+
+  const res = await nativeBridge.startHost({ lan: true, hostName: playerName });
+  if (!res.ok || !res.port || !res.pin) {
+    startStatus = res.error || 'Не удалось запустить LAN-сервер.';
+    startIsError = true;
+    drawStart();
+    return;
+  }
+
+  localNics = await nativeBridge.getLocalIps();
+  const fw = await nativeBridge.checkFirewallProfile();
+  firewallIsPublic = fw.isPublic;
+  const nonVirt = localNics.find((n) => n.kind !== 'virtual');
+  selectedNicIp = nonVirt?.address || localNics[0]?.address || '127.0.0.1';
+  hostPort = res.port;
+  hostPin = res.pin;
+  isLanHost = true;
+  isHost = true;
+
+  await connectWs('ELECTRON_HOST', '127.0.0.1', res.port, res.pin, res.hostToken || playerToken);
+}
+
+async function connectWs(
+  mode: 'LAN_WEB' | 'ELECTRON_HOST' | 'ELECTRON_CLIENT',
+  addr: string,
+  port: number,
+  pin: string,
+  overrideToken?: string,
+): Promise<void> {
+  cleanupSession();
+  if (mode !== 'ELECTRON_HOST') {
+    isLanHost = false;
+    isHost = false;
+  }
+  startStatus = `Подключение к ${addr}:${port}...`;
+  startIsError = false;
+  drawStart();
+
+  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  const wsUrl = `${proto}://${addr}:${port}`;
+  const t = new WsClientTransport(mode, wsUrl, pin, overrideToken || playerToken, playerName);
+  try {
+    await attachTransport(t);
+    nativeBridge?.discoverLan(false);
+  } catch (err) {
+    startStatus = err instanceof Error ? err.message : 'Ошибка подключения';
+    startIsError = true;
+    drawStart();
+  }
+}
+
+async function attachTransport(t: SessionTransport): Promise<void> {
+  transport = t;
+  lastBaseUiKey = '';
+  resetRaidHudCache();
+
+  unsubFns.push(
+    t.onSnapshot((snap) => {
+      const prevPhase = latestSnap?.phase;
+      latestSnap = snap;
+      if (snap.phase === 'LOBBY_BASE') {
+        if (prevPhase !== 'LOBBY_BASE') {
+          resetRaidHudCache();
+          baseUiState.activeModal = 'none';
+          lastBaseUiKey = '';
+        }
+        drawBaseUi();
+      } else {
+        if (prevPhase !== 'RAID_ACTIVE' && snap.myProfile) {
+          const eq = snap.myProfile.equipment;
+          controls.setActiveSlot(eq.primary ? 0 : eq.secondary ? 1 : 2);
+        }
+        const lp = t.getTelemetry();
+        const tele: TelemetryStats = {
+          fps,
+          rttMs: lp.rttMs ?? 0,
+          jitterMs: lp.jitterMs ?? 0,
+          snapshotHz: lp.snapshotHz ?? 20,
+          simStepMs: lp.simStepMs ?? 0,
+          modeLabel: lp.modeLabel ?? 'RAID',
+        };
+        const me = snap.players.find((p) => p.id === snap.myPlayerId);
+        if (me && me.statusFlags & StatusFlag.RAD_SICK) sfx.playGeigerTick();
+        renderRaidHud(uiRoot, {
+          snap,
+          toasts,
+          showTelemetry,
+          telemetry: tele,
+          muted: sfx.isMuted(),
+          onToggleMute: () => sfx.setMuted(!sfx.isMuted()),
+          onAction: (act) => transport?.sendAction(act),
+          onSwitchSlot: (slot) => controls.setActiveSlot(slot),
+          onLockpickSound: (ok) => sfx.playLockpick(ok),
+        });
+      }
+    }),
+  );
+
+  unsubFns.push(
+    t.onEvents((events) => {
+      if (latestSnap) renderer.onSimEvents(events, latestSnap.myPlayerId);
+      const myP =
+        latestSnap?.phase === 'LOBBY_BASE'
+          ? latestSnap.lobby?.players.find((p) => p.id === latestSnap!.myPlayerId)
+          : latestSnap?.players.find((p) => p.id === latestSnap!.myPlayerId);
+      const lx = myP?.x ?? 900;
+      const ly = myP?.y ?? 900;
+
+      for (const ev of events) {
+        if (ev.type === 'SHOT_FIRED') sfx.playShot(ev.weaponId, ev.x1, ev.y1, lx, ly, ev.suppressed);
+        else if (ev.type === 'MELEE_SWING') sfx.playMelee(ev.x, ev.y, lx, ly);
+        else if (ev.type === 'DOOR_TOGGLED') sfx.playDoor(ev.tx * 48 + 24, ev.ty * 48 + 24, lx, ly, ev.tile === TileKind.WINDOW_BROKEN);
+        else if (ev.type === 'HIT') sfx.playHit(ev.targetType === 'player', ev.x, ev.y, lx, ly, ev.armored);
+        else if (ev.type === 'EXPLOSION') sfx.playExplosion(ev.x, ev.y, lx, ly, ev.kind);
+        else if (ev.type === 'WEAPON_JAMMED') sfx.playJamClick(lx, ly, lx, ly);
+        else if (ev.type === 'NOISE') {
+          if (ev.source === 'decoy') sfx.playDecoyPing(ev.x, ev.y, lx, ly);
+          else if (ev.playerId !== latestSnap?.myPlayerId) sfx.playFootstep(ev.x, ev.y, lx, ly, ev.radius);
+        } else if (ev.type === 'LOOT_TAKEN') {
+          if (ev.playerId === latestSnap?.myPlayerId) sfx.playLoot();
+        } else if (ev.type === 'SURGE_STARTED') {
+          sfx.playSurgeAlarm();
+          pushToast('ВНИМАНИЕ! Начался ночной выброс! Бегите к эвакуации!', 'danger');
+        } else if (ev.type === 'TOAST') {
+          pushToast(ev.text, ev.tone);
+        }
+      }
+      if (latestSnap?.phase === 'LOBBY_BASE') drawBaseUi(true);
+    }),
+  );
+
+  unsubFns.push(
+    t.onStatus((state, detail) => {
+      if (state === 'disconnected' || state === 'error') {
+        if (detail) {
+          startStatus = detail;
+          startIsError = state === 'error';
+        }
+        leaveSession();
+      }
+    }),
+  );
+
+  await t.connect();
+  if (inputTimer) clearInterval(inputTimer);
+  inputTimer = setInterval(() => {
+    if (!transport || !latestSnap) return;
+    const cmd = controls.sampleCommand(prevTickMouseAim, seqCounter++, latestSnap.tick);
+    transport.sendInput(cmd);
+  }, TICK_MS);
+}
+
+function cleanupSession(): void {
+  if (inputTimer) {
+    clearInterval(inputTimer);
+    inputTimer = null;
+  }
+  for (const fn of unsubFns) fn();
+  unsubFns = [];
+  transport?.disconnect();
+  transport = null;
+  latestSnap = null;
+}
+
+function leaveSession(): void {
+  cleanupSession();
+  if (isLanHost) {
+    void nativeBridge?.stopHost();
+    isLanHost = false;
+  }
+  if (nativeBridge) void nativeBridge.discoverLan(true);
+  drawStart();
+}
+
+// Handle direct LAN browser join URL (?pin=xxxx)
+if (appMode === 'LAN_WEB') {
+  const params = new URLSearchParams(window.location.search);
+  const autoPin = params.get('pin');
+  if (autoPin && autoPin.length >= 4) {
+    void connectWs('LAN_WEB', window.location.hostname, Number(window.location.port || '80'), autoPin);
+  } else {
+    drawStart();
+  }
+} else {
+  drawStart();
+}
+
+// Main 60 FPS Render Loop
+let prevFrameMs = performance.now();
+function frame(now: number): void {
+  const dtSec = Math.min(0.05, (now - prevFrameMs) / 1000);
+  prevFrameMs = now;
+
+  fpsFrames++;
+  if (now - fpsLastTime >= 500) {
+    fps = Math.round((fpsFrames * 1000) / (now - fpsLastTime));
+    fpsFrames = 0;
+    fpsLastTime = now;
+  }
+
+  // Expire old toasts cleanly
+  const nowEpoch = Date.now();
+  if (toasts.length > 0 && toasts[0].expiresAt <= nowEpoch) {
+    toasts = toasts.filter((t) => t.expiresAt > nowEpoch);
+    if (latestSnap?.phase === 'LOBBY_BASE') drawBaseUi(true);
+  }
+
+  if (latestSnap) {
+    const worldCursor = renderer.screenToWorld(controls.mouseScreenX, controls.mouseScreenY);
+    const pred = transport instanceof WsClientTransport ? transport.getPredictedPosition() : null;
+    const me =
+      latestSnap.phase === 'LOBBY_BASE'
+        ? latestSnap.lobby?.players.find((p) => p.id === latestSnap!.myPlayerId)
+        : latestSnap.players.find((p) => p.id === latestSnap!.myPlayerId);
+    const px = pred?.x ?? me?.x ?? 0;
+    const py = pred?.y ?? me?.y ?? 0;
+    prevTickMouseAim = Math.atan2(worldCursor.y - py, worldCursor.x - px);
+    renderer.render(latestSnap, dtSec, pred, prevTickMouseAim);
+  }
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
